@@ -17,6 +17,16 @@ On Linux the installer adds Ostrata to your applications menu and installs a use
 
 For a headless Linux machine use `./install.sh --cli` to skip GPUI entirely. You can also build with `cargo build --release --locked --no-default-features` and copy the executable to a compatible system. There is no browser, web server or separate runtime to install.
 
+## Automatic updates
+
+Release builds check GitHub in the background on launch when the last check was at least six hours ago. An open desktop app also checks hourly whether an update check is due. New stable versions replace the executable on disk. Restart the app to use the update. A closed app checks next time you run it. Existing installations need one manual reinstall from the updated source to get this feature.
+
+Run `ostrata update` to check immediately and see any errors. Set `OSTRATA_NO_UPDATE=1` to disable background checks, including for custom builds. Updates require curl, a writable installation directory and access to GitHub. Ostrata checks the download against GitHub's SHA-256 digest before replacing the matching desktop or CLI binary. The workflow builds for x86-64 Linux (Ubuntu 24.04 environment), x86-64 Windows, and Intel and Apple Silicon Macs. Other platforms need manual builds.
+
+### Publishing a version
+
+Bump the package version in Cargo.toml, run `cargo check` to refresh Cargo.lock, and commit both files. Push the commit and a matching stable tag, for example `git tag v0.2.1 && git push origin v0.2.1`. GitHub Actions builds both editions and creates a GitHub Release after all platforms succeed. Ordinary branch pushes do not trigger updates.
+
 ## Daily use
 
 - **Skills** shows which providers can see each skill. Search by name, description, provider or tag. Use the switch to enable or disable a skill across providers sharing that source. This renames the entry file between `SKILL.md` and `SKILL.md.ostrata-disabled`. The choice stays local. Independent copies remain separate.

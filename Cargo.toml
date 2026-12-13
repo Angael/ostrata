@@ -23,6 +23,8 @@ tempfile = "3"
 toml = "0.9"
 walkdir = "2"
 chrono = "0.4"
+self-replace = "1"
+semver = "1"
 
 [profile.dev]
 debug = 0

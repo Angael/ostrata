@@ -3,6 +3,7 @@ mod schedule;
 mod sync;
 #[cfg(feature = "desktop")]
 mod ui;
+mod update;
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 use library::*;
@@ -17,6 +18,11 @@ struct Args {
 #[derive(Subcommand)]
 enum Cmd {
     Ui,
+    /// Install the latest stable GitHub release.
+    Update {
+        #[arg(long, hide = true)]
+        background: bool,
+    },
     List,
     Status,
     Create {
@@ -77,8 +83,14 @@ enum Cmd {
     },
 }
 fn main() -> Result<()> {
+    let command = Args::parse().command.unwrap_or(Cmd::Ui);
+    if let Cmd::Update { background } = command {
+        return update::run(background);
+    }
+    update::start(matches!(command, Cmd::Ui));
     let mut lib = Library::open()?;
-    match Args::parse().command.unwrap_or(Cmd::Ui) {
+    match command {
+        Cmd::Update { .. } => unreachable!(),
         Cmd::Ui => {
             #[cfg(feature = "desktop")]
             ui::launch(lib);

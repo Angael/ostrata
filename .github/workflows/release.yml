@@ -1,0 +1,69 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: windows-2025
+            platform: windows-x86_64.exe
+          - runner: macos-15
+            platform: macos-aarch64
+          - runner: macos-15-intel
+            platform: macos-x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev pkg-config libfontconfig1-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libasound2-dev libvulkan-dev
+      - name: Check version and build both editions
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          cargo test --locked --no-default-features --bin ostrata --test update
+          if [[ "$RUNNER_OS" == Linux ]]; then cargo test --locked --no-default-features --test roundtrip; fi
+          mkdir dist
+          for edition in cli desktop; do
+            if [[ "$edition" == cli ]]; then
+              cargo build --locked --release --no-default-features
+            else
+              cargo build --locked --release
+            fi
+            binary=target/release/ostrata
+            if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
+            [[ "$("$binary" --version | tr -d '\r')" == "ostrata ${GITHUB_REF_NAME#v}" ]]
+            cp "$binary" "dist/ostrata-$edition-$PLATFORM"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
