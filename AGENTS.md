@@ -6,6 +6,7 @@ Agents manage this repository end to end, including implementation, verification
 
 - Inspect the working tree and fetch `origin` before starting. Work directly on `main` by default. Fast-forward when possible and preserve unrelated local changes.
 - Keep commits focused. Review the staged diff, commit the completed work and push to `origin/main`. Verify the remote contains the commit. Never force-push shared history.
+- After changes, automatically install the latest verified Ostrata build on the development machine and confirm the installed binary matches that build.
 - Keep the README short and user-facing. Put maintenance instructions here.
 - Omit AI attribution from commits, PRs, issues and comments. Store PR media on the `pr-assets` branch and link to it.
 
@@ -24,7 +25,7 @@ cargo clippy --release --all-targets --locked -- -D warnings
 
 ## Releases
 
-Release user-facing fixes and features by default. Skip releases for documentation and maintenance changes that leave the shipped app unchanged.
+Keep GitHub Releases current by publishing a stable release for every meaningful change to `main`, including user-facing fixes and features. Skip releases for documentation and maintenance changes that leave the shipped app unchanged.
 
 1. Check the latest published release, remote tags and package version. Choose the next stable semantic version unless the user specified one. Bump the package version in `Cargo.toml`, run `cargo check` to refresh `Cargo.lock` and review both files before running the release checks.
 2. Commit and push the verified changes to `main`. Confirm the intended commit is on `origin/main` and the tag is unused. Tag that commit as `vX.Y.Z` matching the package version and push only that tag.
