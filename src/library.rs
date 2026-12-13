@@ -1,0 +1,519 @@
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+pub const PROVIDERS: [&str; 6] = ["Codex", "Claude", "Agents", "OMP", "Pi", "OpenCode"];
+pub const SKILL: &str = "SKILL.md";
+pub const OFF: &str = "SKILL.md.ostrata-disabled";
+pub type Names = BTreeSet<String>;
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub repo: String,
+    pub directory: String,
+    pub ignored: Names,
+    pub tags: Names,
+    pub selected: Names,
+    pub removed: Names,
+    pub assigned: BTreeMap<String, Names>,
+    pub sources: BTreeMap<String, PathBuf>,
+    pub links: bool,
+    pub interval: u32,
+    pub scheduled: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            repo: String::new(),
+            directory: "skills".into(),
+            ignored: Names::new(),
+            tags: Names::new(),
+            selected: Names::new(),
+            removed: Names::new(),
+            assigned: Default::default(),
+            sources: Default::default(),
+            links: true,
+            interval: 720,
+            scheduled: false,
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Library {
+    pub data: PathBuf,
+    pub roots: BTreeMap<String, PathBuf>,
+    pub config: Config,
+    saved: std::cell::RefCell<Config>,
+}
+#[derive(Clone, Debug)]
+pub struct Route {
+    pub provider: String,
+    pub path: PathBuf,
+    pub linked: bool,
+    pub mode: String,
+}
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub name: String,
+    pub path: PathBuf,
+    pub routes: Vec<Route>,
+    pub prompt: bool,
+    pub description: String,
+}
+impl Item {
+    pub fn off(&self) -> bool {
+        self.path.ends_with(OFF)
+    }
+    pub fn folder(&self) -> &Path {
+        self.path.parent().unwrap()
+    }
+    pub fn text(&self) -> Result<String> {
+        match fs::read_to_string(&self.path) {
+            Err(e) if self.prompt && e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            other => Ok(other?),
+        }
+    }
+    pub fn save(&self, old: &str, new: &str) -> Result<()> {
+        ensure!(
+            self.text()? == old,
+            "File changed on disk. Reload before saving."
+        );
+        ensure!(
+            !self.path.is_symlink(),
+            "File has been relinked. Reload before saving."
+        );
+        atomic(&self.path, new.as_bytes())
+    }
+    pub fn toggle(&self) -> Result<()> {
+        ensure!(!self.prompt, "Only skills can be disabled");
+        ensure!(
+            self.path.ends_with(SKILL) || self.off(),
+            "This skill links to a custom file. Toggle its provider link instead."
+        );
+        let dest = self
+            .path
+            .with_file_name(if self.off() { SKILL } else { OFF });
+        ensure!(
+            !exists(&dest),
+            "Another file already exists at {}",
+            dest.display()
+        );
+        fs::rename(&self.path, dest)?;
+        Ok(())
+    }
+}
+pub fn exists(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+pub fn valid(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 80
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            && !name.ends_with('.'),
+        "Use letters, numbers, hyphens, underscores or dots. Start with a letter or number."
+    );
+    Ok(())
+}
+pub fn atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let dir = path.parent().context("Missing parent")?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(data)?;
+    if let Ok(meta) = path.metadata() {
+        tmp.as_file().set_permissions(meta.permissions())?;
+    }
+    tmp.persist(path)?;
+    Ok(())
+}
+pub fn json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)
+            .with_context(|| format!("Invalid {}", path.display()))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    atomic(path, &serde_json::to_vec_pretty(value)?)
+}
+pub fn link(source: &Path, dest: &Path) -> Result<()> {
+    ensure!(source.exists(), "Create the source first");
+    ensure!(
+        !exists(dest),
+        "{} already exists. Existing files are never replaced.",
+        dest.display()
+    );
+    fs::create_dir_all(dest.parent().unwrap())?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(source, dest)?;
+    #[cfg(windows)]
+    if source.is_dir() {
+        std::os::windows::fs::symlink_dir(source, dest)?
+    } else {
+        std::os::windows::fs::symlink_file(source, dest)?
+    }
+    Ok(())
+}
+pub fn unlink(path: &Path) -> Result<()> {
+    ensure!(path.is_symlink(), "Only symlinks can be removed");
+    #[cfg(windows)]
+    if path.is_dir() {
+        fs::remove_dir(path)?;
+        return Ok(());
+    }
+    fs::remove_file(path)?;
+    Ok(())
+}
+fn yaml(path: &Path) -> serde_yaml_ng::Value {
+    serde_yaml_ng::from_str(&fs::read_to_string(path).unwrap_or_default()).unwrap_or_default()
+}
+impl Library {
+    pub fn open() -> Result<Self> {
+        let home = dirs::home_dir().context("No home directory")?;
+        let mut lib = Self::at(&home)?;
+        for (provider, key) in [("Codex", "CODEX_HOME"), ("Claude", "CLAUDE_CONFIG_DIR")] {
+            if let Some(value) = env::var_os(key).filter(|v| !v.is_empty()) {
+                lib.roots.insert(provider.into(), PathBuf::from(value));
+            }
+        }
+        if let Some(v) = env::var_os("XDG_CONFIG_HOME") {
+            lib.roots
+                .insert("OpenCode".into(), PathBuf::from(v).join("opencode"));
+        }
+        Ok(lib)
+    }
+    pub fn at(home: &Path) -> Result<Self> {
+        let data = home.join(".ostrata");
+        let roots = PROVIDERS
+            .into_iter()
+            .zip([
+                ".codex",
+                ".claude",
+                ".agents",
+                ".omp/agent",
+                ".pi/agent",
+                ".config/opencode",
+            ])
+            .map(|(p, d)| (p.to_owned(), home.join(d)))
+            .collect();
+        let config: Config = json(&data.join("config.json"))?;
+        Ok(Self {
+            saved: std::cell::RefCell::new(config.clone()),
+            config,
+            data,
+            roots,
+        })
+    }
+    pub fn lock(&self) -> Result<File> {
+        fs::create_dir_all(&self.data)?;
+        let f = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.data.join("lock"))?;
+        fs2::FileExt::try_lock_exclusive(&f).context("Another Ostrata operation is running")?;
+        ensure!(
+            json::<Config>(&self.data.join("config.json"))? == *self.saved.borrow(),
+            "Settings changed in another process. Reload the library."
+        );
+        Ok(f)
+    }
+    pub fn persist(&self) -> Result<()> {
+        write_json(&self.data.join("config.json"), &self.config)?;
+        self.saved.replace(self.config.clone());
+        Ok(())
+    }
+    pub fn shown(&self, p: &str) -> bool {
+        !self.config.ignored.contains(p)
+    }
+    pub fn prompt(&self, p: &str) -> PathBuf {
+        self.roots[p].join(if p == "Claude" {
+            "CLAUDE.md"
+        } else {
+            "AGENTS.md"
+        })
+    }
+    pub fn skill(&self, p: &str, name: &str) -> PathBuf {
+        self.roots[p].join("skills").join(name)
+    }
+    pub fn create(&self, name: &str, p: &str) -> Result<PathBuf> {
+        valid(name)?;
+        let folder = self.skill(p, name);
+        fs::create_dir_all(folder.parent().unwrap())?;
+        fs::create_dir(&folder)?;
+        let path = folder.join(SKILL);
+        atomic(
+            &path,
+            format!("---\nname: {name}\ndescription: \n---\n\n").as_bytes(),
+        )?;
+        Ok(path.canonicalize()?)
+    }
+    pub fn assign(&mut self, item: &Item, tag: &str) -> Result<()> {
+        valid(tag)?;
+        valid(&item.name)?;
+        ensure!(
+            item.path.ends_with(SKILL) || item.off(),
+            "Only complete skill folders can be tagged"
+        );
+        ensure!(!item.prompt, "Tags are for skills");
+        if let Some(src) = self.config.sources.get(&item.name) {
+            ensure!(
+                src == item.folder(),
+                "A separate copy with this name is already tagged"
+            );
+        }
+        self.config.tags.insert(tag.into());
+        let tags = self.config.assigned.entry(item.name.clone()).or_default();
+        let key = format!("{tag}/{}", item.name);
+        if tags.remove(tag) {
+            self.config.removed.insert(key);
+        } else {
+            tags.insert(tag.into());
+            self.config.removed.remove(&key);
+        }
+        self.config
+            .sources
+            .insert(item.name.clone(), item.folder().into());
+        self.persist()
+    }
+    pub fn tags(&self, item: &Item) -> Names {
+        if item.prompt
+            || self
+                .config
+                .sources
+                .get(&item.name)
+                .is_some_and(|p| p != item.folder())
+        {
+            return Names::new();
+        }
+        self.config
+            .assigned
+            .get(&item.name)
+            .cloned()
+            .unwrap_or_default()
+    }
+    pub fn backup_prompt(&self, item: &Item, p: &str) -> Result<PathBuf> {
+        ensure!(
+            item.prompt && item.path.is_file() && self.roots.contains_key(p) && p != "Agents",
+            "Save the source prompt first"
+        );
+        let dest = self.prompt(p);
+        ensure!(
+            dest.is_file() && !dest.is_symlink() && dest.canonicalize()? != item.path,
+            "Destination changed. Reload first."
+        );
+        let backup = dest.with_extension(format!(
+            "md.ostrata-{}.bak",
+            chrono::Utc::now().timestamp_millis()
+        ));
+        ensure!(!exists(&backup), "Backup already exists");
+        fs::rename(&dest, &backup)?;
+        if let Err(e) = link(&item.path, &dest) {
+            fs::rename(&backup, &dest)?;
+            return Err(e);
+        }
+        Ok(backup)
+    }
+    pub fn route(&self, item: &Item, p: &str) -> Result<()> {
+        ensure!(
+            self.roots.contains_key(p) && (!item.prompt || p != "Agents"),
+            "Invalid target"
+        );
+        let dest = if item.prompt {
+            self.prompt(p)
+        } else {
+            self.skill(p, &item.name)
+        };
+        let source = if item.prompt {
+            item.path.as_path()
+        } else {
+            item.folder()
+        };
+        if dest.is_symlink() && dest.canonicalize().ok().as_deref() == Some(source) {
+            unlink(&dest)
+        } else {
+            link(source, &dest)
+        }
+    }
+    pub fn items(&self) -> Result<Vec<Item>> {
+        let omp = yaml(&self.roots["OMP"].join("config.yml"));
+        let codex = fs::read_to_string(self.roots["Codex"].join("config.toml"))
+            .unwrap_or_default()
+            .parse::<toml::Table>()
+            .unwrap_or_default();
+        let claude: serde_json::Value =
+            json(&self.roots["Claude"].join("settings.json")).unwrap_or_default();
+        let mut dirs: Vec<_> = PROVIDERS
+            .iter()
+            .map(|p| (*p, self.roots[*p].join("skills")))
+            .collect();
+        dirs.push(("OpenCode", self.roots["OpenCode"].join("skill")));
+        dirs.push(("Codex", self.roots["Agents"].join("skills")));
+        for p in ["Claude", "Codex", "Pi", "Agents"] {
+            if omp["skills"][format!("enable{p}User")].as_bool() == Some(true) {
+                dirs.push(("OMP", self.roots[p].join("skills")));
+            }
+        }
+        for value in omp["skills"]["customDirectories"]
+            .as_sequence()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+        {
+            let path = value
+                .strip_prefix("~/")
+                .map(|v| self.data.parent().unwrap().join(v))
+                .unwrap_or_else(|| PathBuf::from(value));
+            if path.is_absolute() {
+                dirs.push(("OMP", path))
+            }
+        }
+        let mut map: BTreeMap<PathBuf, Item> = BTreeMap::new();
+        for (provider, root) in dirs {
+            if !self.shown(provider) || !root.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(&root)?.flatten() {
+                let folder = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let file = if folder.join(OFF).is_file() {
+                    folder.join(OFF)
+                } else {
+                    folder.join(SKILL)
+                };
+                if !file.is_file() {
+                    continue;
+                }
+                let path = file.canonicalize()?;
+                let text = fs::read_to_string(&path)
+                    .unwrap_or_default()
+                    .replace("\r\n", "\n");
+                let meta: serde_yaml_ng::Value = text
+                    .strip_prefix("---\n")
+                    .and_then(|s| s.split_once("\n---"))
+                    .and_then(|(s, _)| serde_yaml_ng::from_str(s).ok())
+                    .unwrap_or_default();
+                let mode = match provider {
+                    _ if path.ends_with(OFF) => "Off",
+                    "Codex" => {
+                        let disabled = codex
+                            .get("skills")
+                            .and_then(|v| v.get("config"))
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|a| {
+                                a.iter().any(|c| {
+                                    c.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+                                        && (c.get("name").and_then(|v| v.as_str()) == Some(&name)
+                                            || c.get("path").and_then(|v| v.as_str()).is_some_and(
+                                                |s| {
+                                                    [&file, &folder, &path]
+                                                        .iter()
+                                                        .any(|p| p.as_path() == Path::new(s))
+                                                },
+                                            ))
+                                })
+                            });
+                        if disabled{"Disabled"}else if yaml(&folder.join("agents/openai.yaml"))["policy"]["allow_implicit_invocation"].as_bool()==Some(false){"Manual"}else{"Auto"}
+                    }
+                    "Agents" => "Shared",
+                    "OpenCode" => "Unknown",
+                    "OMP"
+                        if omp["skills"]["enabled"].as_bool() == Some(false)
+                            || omp["disabledExtensions"].as_sequence().is_some_and(|a| {
+                                a.iter()
+                                    .any(|x| x.as_str() == Some(&format!("skill:{name}")))
+                            }) =>
+                    {
+                        "Disabled"
+                    }
+                    "Claude"
+                        if matches!(
+                            claude["skillOverrides"][&name].as_str(),
+                            Some("off" | "disabled")
+                        ) =>
+                    {
+                        "Disabled"
+                    }
+                    "Claude" if claude["skillOverrides"][&name] == "user-invocable-only" => {
+                        "Manual"
+                    }
+                    _ if meta["disable-model-invocation"].as_bool() == Some(true)
+                        || (provider == "OMP" && meta["hide"].as_bool() == Some(true)) =>
+                    {
+                        "Manual"
+                    }
+                    "Claude" if meta["user-invocable"].as_bool() == Some(false) => "Model only",
+                    _ => "Auto",
+                };
+                let item = map.entry(path.clone()).or_insert_with(|| Item {
+                    name,
+                    path,
+                    routes: vec![],
+                    prompt: false,
+                    description: meta["description"].as_str().unwrap_or("").into(),
+                });
+                if !item
+                    .routes
+                    .iter()
+                    .any(|r| r.provider == provider && r.path == folder)
+                {
+                    item.routes.push(Route {
+                        provider: provider.into(),
+                        linked: folder.is_symlink() || file.is_symlink() || root.is_symlink(),
+                        path: folder,
+                        mode: mode.into(),
+                    });
+                }
+            }
+        }
+        let mut items: Vec<_> = map.into_values().collect();
+        items.sort_by_key(|i| i.name.to_lowercase());
+        for p in PROVIDERS
+            .into_iter()
+            .filter(|p| *p != "Agents" && self.shown(p))
+        {
+            let file = self.prompt(p);
+            let path = file.canonicalize().unwrap_or_else(|_| file.clone());
+            items.push(Item {
+                name: file.file_name().unwrap().to_string_lossy().into(),
+                path,
+                prompt: true,
+                description: format!("{p} global instructions"),
+                routes: vec![Route {
+                    provider: p.into(),
+                    linked: file.is_symlink(),
+                    path: file,
+                    mode: "Global".into(),
+                }],
+            });
+        }
+        Ok(items)
+    }
+    pub fn find(&self, name: &str, p: &str) -> Result<Item> {
+        for i in self.items()? {
+            if (if i.prompt {
+                name == "@prompt"
+            } else {
+                i.name == name
+            }) && i.routes.iter().any(|r| r.provider == p)
+            {
+                return Ok(i);
+            }
+        }
+        bail!("No {name} in {p}")
+    }
+}

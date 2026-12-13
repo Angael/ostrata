@@ -1,0 +1,10 @@
+<svg viewBox="0 0 128 128" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="slate" x2="0.25" y2="1"><stop stop-color="#343337"/><stop offset="1" stop-color="#131317"/></linearGradient>
+    <linearGradient id="peach" x2=".8" y2=".6"><stop stop-color="#ffdcaa"/><stop offset="1" stop-color="#ff995e"/></linearGradient>
+  </defs>
+  <rect x="3" y="3" width="122" height="122" rx="31" fill="url(#slate)" stroke="#464348" stroke-width="2"/>
+  <path d="M20 74 64 96 108 74V86L64 108 20 86Z" fill="#ad5940"/>
+  <path d="M20 56 64 78 108 56V68L64 90 20 68Z" fill="#ef8554"/>
+  <path d="M20 43 64 21 108 43 64 65ZM45 43 64 52.5 83 43 64 33.5Z" fill-rule="evenodd" fill="url(#peach)"/>
+</svg>
