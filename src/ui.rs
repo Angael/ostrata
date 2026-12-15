@@ -1,17 +1,19 @@
 use crate::{
     library::*,
     schedule,
-    sync::{self, Report},
+    sync::{self, Remote, Report},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use gpui_kit::{
     component::{
         Theme, ThemeMode,
-        input::{Editor, EditorState, Input, InputState},
+        input::{Editor, EditorState, Input, InputEvent, InputState},
+        tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
     *,
 };
+use std::{collections::BTreeMap, time::Duration};
 
 const INK: u32 = 0xf2f1ee;
 const DIM: u32 = 0x9a9da8;
@@ -21,6 +23,21 @@ const LINE: u32 = 0x2a2c31;
 const ACCENT: u32 = 0xffac78;
 const MINT: u32 = 0x95d7bd;
 const RAISED: u32 = 0x222429;
+const WARN: u32 = 0xf2cc60;
+fn tone(provider: &str) -> u32 {
+    match provider {
+        "Codex" => 0x7fa8ff,
+        "Claude" => 0xe8916b,
+        "Agents" => 0xd9c56c,
+        "OMP" => 0xc79bf2,
+        "Pi" => 0xf08bb4,
+        _ => 0x6fd0d8,
+    }
+}
+fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let text = text.into();
+    move |w, cx| Tooltip::new(text.clone()).max_w(px(340.)).build(w, cx)
+}
 fn row() -> Div {
     div().flex().items_center().gap_2()
 }
@@ -53,11 +70,22 @@ fn badge(s: impl Into<String>, tone: u32) -> Div {
 fn spacer() -> Div {
     div().flex_1()
 }
-fn dot(on: bool) -> Div {
+fn dot(color: u32) -> Div {
     div()
         .size(px(7.))
+        .flex_shrink_0()
         .rounded_full()
-        .bg(rgb(if on { MINT } else { 0x656771 }))
+        .bg(rgb(color))
+}
+/// Small colored harness name for lists.
+fn mark(provider: &str, on: bool) -> Div {
+    row()
+        .gap_1()
+        .text_size(px(11.))
+        .text_color(rgb(if on { tone(provider) } else { 0x656771 }))
+        .child(dot(if on { tone(provider) } else { 0x484b54 }).size(px(6.)))
+        .child(provider.to_owned())
+        .when(!on, |d| d.line_through())
 }
 fn switch(on: bool) -> Div {
     row()
@@ -85,9 +113,17 @@ fn period(m: u32) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
     New,
-    Link,
+    Places,
     Tag,
     Filter,
+}
+#[derive(Clone, PartialEq)]
+enum RepoState {
+    Unknown,
+    Checking,
+    Invalid(String),
+    Found(Remote),
+    Failed(String),
 }
 #[derive(Clone)]
 enum Do {
@@ -99,8 +135,18 @@ enum Do {
     Close,
     Filter(String),
     Create,
-    Link(String),
-    Backup(String),
+    /// Turn the shown item on or off for one harness.
+    Place(String),
+    Replace(String),
+    MainPlace(String),
+    Primary(String),
+    /// Keep this copy and link all others to it.
+    Keep(usize),
+    Compare(usize),
+    MergeSame,
+    /// Link a harness without a prompt to the existing one.
+    Adopt(usize, String),
+    OpenSettings,
     Tag(String),
     AddTag,
     Provider(String),
@@ -133,6 +179,16 @@ struct Workspace {
     error: bool,
     busy: bool,
     report: Report,
+    /// Keeps shortcuts such as Escape working when no field has focus.
+    focus: FocusHandle,
+    repo_state: RepoState,
+    repo_task: Option<Task<()>>,
+    /// Items with separate copies, and whether those copies are identical.
+    duplicates: BTreeMap<String, bool>,
+    diff: Option<(usize, String)>,
+}
+fn key(item: &Item) -> &str {
+    if item.prompt { "@prompt" } else { &item.name }
 }
 type Cx<'a> = Context<'a, Workspace>;
 fn button(
@@ -198,7 +254,7 @@ impl Workspace {
         let minutes = field("Minutes", &cfg.interval.to_string(), w, cx);
         cx.observe(&minutes, |_, _, cx| cx.notify()).detach();
         let mut v = Self {
-            repo: field("owner/repository", &cfg.repo, w, cx),
+            repo: field("owner/repository or GitHub link", &cfg.repo, w, cx),
             directory: field("Repository root", &cfg.directory, w, cx),
             minutes,
             name: field("Skill name", "", w, cx),
@@ -217,7 +273,41 @@ impl Workspace {
             notice: String::new(),
             busy: false,
             error: false,
+            focus: cx.focus_handle(),
+            repo_state: RepoState::Unknown,
+            repo_task: None,
+            duplicates: BTreeMap::new(),
+            diff: None,
         };
+        for (input, action) in [
+            (&v.name, Do::Create),
+            (&v.tag, Do::AddTag),
+            (&v.repo, Do::Configure),
+            (&v.directory, Do::Configure),
+            (&v.minutes, Do::Timer(true)),
+        ] {
+            cx.subscribe_in(input, w, move |v, _, e: &InputEvent, w, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    v.act(action.clone(), w, cx)
+                }
+            })
+            .detach();
+        }
+        cx.subscribe_in(&v.search, w, |v, _, e: &InputEvent, w, cx| {
+            if matches!(e, InputEvent::PressEnter { .. })
+                && let Some(n) = v.visible(cx).first().copied()
+            {
+                v.act(Do::Select(n), w, cx)
+            }
+        })
+        .detach();
+        cx.subscribe_in(&v.repo, w, |v, _, e: &InputEvent, w, cx| {
+            if matches!(e, InputEvent::Change) {
+                v.check_repo(Duration::from_millis(500), w, cx)
+            }
+        })
+        .detach();
+        cx.observe(&v.directory, |_, _, cx| cx.notify()).detach();
         if let Err(e) = v.reload(w, cx) {
             v.fail(e);
         }
@@ -238,6 +328,116 @@ impl Workspace {
         });
         v
     }
+    /// Look the typed repository up on GitHub once typing pauses.
+    fn check_repo(&mut self, delay: Duration, w: &mut Window, cx: &mut Cx) {
+        let text = self.repo.read(cx).value().to_string();
+        self.repo_task = None;
+        if text.trim().is_empty() {
+            self.repo_state = RepoState::Unknown;
+            return cx.notify();
+        }
+        self.repo_state = RepoState::Checking;
+        cx.notify();
+        // Replacing the task drops the previous one, so only the latest text counts.
+        self.repo_task = Some(cx.spawn_in(w, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let state = match sync::parse_repo(&text) {
+                Err(e) => RepoState::Invalid(e.to_string()),
+                Ok(repo) => {
+                    let shown = repo.clone();
+                    let _ = this.update_in(cx, |v, w, cx| {
+                        if v.repo.read(cx).value().as_ref() != shown {
+                            v.repo.update(cx, |s, c| s.set_value(shown, w, c))
+                        }
+                    });
+                    let found = cx
+                        .background_executor()
+                        .spawn(async move { sync::lookup(&repo) })
+                        .await;
+                    match found {
+                        Ok(found) => RepoState::Found(found),
+                        Err(e) => RepoState::Failed(format!("{e:#}")),
+                    }
+                }
+            };
+            let _ = this.update(cx, |v, cx| {
+                v.repo_state = state;
+                cx.notify()
+            });
+        }));
+    }
+    fn open_settings(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.settings = true;
+        self.tag.update(cx, |s, c| s.set_value("", w, c));
+        self.report = json(&self.lib.data.join("last.json")).unwrap_or_default();
+        self.check_repo(Duration::ZERO, w, cx);
+    }
+    fn lead(&self, n: usize) -> usize {
+        if self.items[n].prompt {
+            return n;
+        }
+        self.lib.lead(&self.items, &self.items[n]).unwrap_or(n)
+    }
+    fn group(&self, n: usize) -> Vec<usize> {
+        if self.items[n].prompt {
+            vec![n]
+        } else {
+            copies(&self.items, &self.items[n])
+        }
+    }
+    /// List rows after search and filter. Copies of a skill share one row.
+    fn visible(&self, cx: &App) -> Vec<usize> {
+        let q = self.search.read(cx).value().trim().to_lowercase();
+        (0..self.items.len())
+            .filter(|n| {
+                let item = &self.items[*n];
+                if self.prompts != item.prompt || self.lead(*n) != *n {
+                    return false;
+                }
+                let mut text = format!("{} {}", item.name, item.description);
+                let mut shown = self.filter.is_empty();
+                for c in self.group(*n) {
+                    let c = &self.items[c];
+                    for r in &c.routes {
+                        shown |= r.provider == self.filter;
+                        text += &format!(" {}", r.provider);
+                    }
+                    for t in self.lib.tags(c) {
+                        text += &format!(" {t}");
+                    }
+                }
+                shown && text.to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+    fn find_duplicates(&mut self) {
+        self.duplicates.clear();
+        for item in &self.items {
+            if self.duplicates.contains_key(key(item)) {
+                continue;
+            }
+            let all = copies(&self.items, item);
+            if all.len() > 1 {
+                let first = &self.items[all[0]];
+                let same = all[1..].iter().all(|n| {
+                    let other = &self.items[*n];
+                    other.off() == first.off() && sync::identical(first.source(), other.source())
+                });
+                self.duplicates.insert(key(item).into(), same);
+            }
+        }
+    }
+    fn same_skills(&self) -> Vec<String> {
+        self.duplicates
+            .iter()
+            .filter(|(name, same)| **same && *name != "@prompt")
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+    fn tilde(&self, path: &std::path::Path) -> String {
+        path.to_string_lossy()
+            .replace(&*self.lib.data.parent().unwrap().to_string_lossy(), "~")
+    }
     fn dirty(&self, cx: &App) -> bool {
         self.editor.read(cx).value().as_ref() != self.original
     }
@@ -257,6 +457,7 @@ impl Workspace {
             .transpose()?
             .unwrap_or_default();
         self.selected = n;
+        self.diff = None;
         self.original = text;
         self.editor = editor(&self.original, w, cx);
         cx.observe(&self.editor, |_, _, cx| cx.notify()).detach();
@@ -265,27 +466,36 @@ impl Workspace {
     fn reload(&mut self, w: &mut Window, cx: &mut Cx) -> Result<()> {
         let prior = self.items.get(self.selected).cloned();
         self.items = self.lib.items()?;
-        let n = self
-            .items
-            .iter()
-            .position(|i| {
-                i.prompt == self.prompts
-                    && prior.as_ref().is_some_and(|p| {
-                        if i.prompt {
-                            p.routes[0].provider == i.routes[0].provider
-                        } else {
-                            p.folder() == i.folder()
-                        }
-                    })
-            })
-            .or_else(|| self.items.iter().position(|i| i.prompt == self.prompts))
-            .unwrap_or(usize::MAX);
+        self.find_duplicates();
+        let find = |test: &dyn Fn(&Item, &Item) -> bool| {
+            let p = prior.as_ref()?;
+            self.items
+                .iter()
+                .position(|i| i.prompt == self.prompts && p.prompt == i.prompt && test(i, p))
+        };
+        let n = find(&|i, p| {
+            if i.prompt {
+                i.routes.iter().any(|r| r.provider == p.routes[0].provider)
+            } else {
+                p.folder() == i.folder()
+            }
+        })
+        // Merging or moving changes the folder but not the name.
+        .or_else(|| find(&|i, p| !i.prompt && i.name == p.name).map(|n| self.lead(n)))
+        .or_else(|| {
+            let first = self.items.iter().position(|i| i.prompt == self.prompts)?;
+            Some(self.lead(first))
+        })
+        .unwrap_or(usize::MAX);
         self.load(n, w, cx)
     }
     fn act(&mut self, action: Do, w: &mut Window, cx: &mut Cx) {
         self.notice.clear();
         self.error = false;
+        let menu = self.menu;
         if let Err(e) = self.perform(action, w, cx) {
+            // Keep the popup open so the input can be corrected.
+            self.menu = menu;
             self.fail(e)
         }
         cx.notify();
@@ -302,11 +512,24 @@ impl Workspace {
         ensure!(!self.busy, "Sync in progress");
         if let Do::Menu(m) = a {
             self.menu = Some(m);
+            let input = match m {
+                Menu::New => Some(&self.name),
+                Menu::Tag => Some(&self.tag),
+                _ => None,
+            };
+            if let Some(input) = input {
+                input.update(cx, |s, c| {
+                    s.set_value("", w, c);
+                    s.focus(w, c)
+                });
+            } else {
+                self.focus.focus(w, cx);
+            }
             return Ok(());
         }
         self.menu = None;
         if matches!(a, Do::Save) {
-            let i = &self.items[self.selected];
+            let i = self.items.get(self.selected).context("Nothing to save")?;
             let text = self.editor.read(cx).value().to_string();
             let _lock = self.lib.lock()?;
             i.save(&self.original, &text)?;
@@ -319,18 +542,39 @@ impl Workspace {
             {
                 self.items[self.selected] = updated;
             }
+            self.diff = None;
+            self.find_duplicates();
             self.notice.clear();
             return Ok(());
         }
         if matches!(a, Do::Discard) {
             return self.reload(w, cx);
         }
-        self.clean(cx)?;
+        // These leave the open file alone, so unsaved edits can stay.
+        if !matches!(
+            a,
+            Do::Settings
+                | Do::OpenSettings
+                | Do::Filter(_)
+                | Do::Tag(_)
+                | Do::AddTag
+                | Do::SyncTag(_)
+                | Do::Links
+                | Do::Primary(_)
+                | Do::Configure
+                | Do::Compare(_)
+        ) {
+            self.clean(cx)?;
+        }
         match a {
             Do::Settings => {
-                self.settings = !self.settings;
-                self.report = json(&self.lib.data.join("last.json")).unwrap_or_default();
+                if self.settings {
+                    self.settings = false
+                } else {
+                    self.open_settings(w, cx)
+                }
             }
+            Do::OpenSettings => self.open_settings(w, cx),
             Do::Page(p) => {
                 self.settings = false;
                 self.prompts = p;
@@ -344,7 +588,13 @@ impl Workspace {
             }
             Do::Toggle(n) => {
                 let _lock = self.lib.lock()?;
-                self.items[n].toggle()?;
+                let off = self.items[n].off();
+                // Separate copies would otherwise stay active in other harnesses.
+                for c in self.group(n) {
+                    if self.items[c].off() == off {
+                        self.items[c].toggle()?;
+                    }
+                }
                 self.reload(w, cx)?;
             }
             Do::Filter(s) => {
@@ -353,11 +603,13 @@ impl Workspace {
             Do::Create => {
                 let name = self.name.read(cx).value().trim().to_owned();
                 let _lock = self.lib.lock()?;
-                let provider = PROVIDERS
-                    .into_iter()
-                    .find(|p| self.lib.shown(p))
-                    .ok_or_else(|| anyhow::anyhow!("Show a provider first"))?;
-                let path = self.lib.create(&name, provider)?;
+                valid(&name)?;
+                ensure!(
+                    !self.items.iter().any(|i| !i.prompt && i.name == name),
+                    "A skill called {name} already exists"
+                );
+                let provider = self.lib.main().to_owned();
+                let path = self.lib.create(&name, &provider)?;
                 self.settings = false;
                 self.prompts = false;
                 self.filter.clear();
@@ -368,17 +620,135 @@ impl Workspace {
                     self.load(n, w, cx)?;
                 }
             }
-            Do::Backup(p) => {
+            Do::Place(p) => {
                 let _lock = self.lib.lock()?;
-                let backup = self.lib.backup_prompt(&self.items[self.selected], &p)?;
+                let item = self.items[self.selected].clone();
+                let place = self.lib.place(&item, &p);
+                let own = matches!(place, Place::Main | Place::Linked);
+                let alone = !PROVIDERS
+                    .iter()
+                    .any(|q| *q != p && self.lib.place(&item, q) == Place::Linked);
+                let mut note = String::new();
+                if place == Place::Separate {
+                    let dest = self.lib.location(&item, &p).canonicalize()?;
+                    let n = self
+                        .items
+                        .iter()
+                        .position(|i| i.source() == dest)
+                        .with_context(|| {
+                            format!("{p} has another file there. Open Manage to replace it.")
+                        })?;
+                    return self.load(n, w, cx);
+                } else if own && !item.prompt && (item.off() || (place == Place::Main && alone)) {
+                    // The only harness left: turn the skill itself off or back on.
+                    item.toggle()?;
+                } else if place == Place::Absent
+                    && p == self.lib.main()
+                    && PROVIDERS
+                        .iter()
+                        .any(|q| self.lib.place(&item, q) == Place::Main)
+                {
+                    // Back on in the preferred harness: the real files return there.
+                    self.lib.set_main(&item, &p)?;
+                } else {
+                    self.lib.route(&item, &p)?;
+                    if place == Place::Main {
+                        note = format!("Turned off for {p}. The files moved to a linked harness.");
+                    }
+                }
                 self.reload(w, cx)?;
-                self.notice = format!("Original saved at {}", backup.display());
+                if own
+                    && let Some(i) = self.items.get(self.selected)
+                    && self.lib.place(i, &p) == Place::Inherited
+                {
+                    let via = i.routes.iter().find(|r| r.provider == p).unwrap();
+                    note = format!(
+                        "{p} still reads this from {}. Turn it off there too.",
+                        self.tilde(&via.path)
+                    );
+                }
+                self.notice = note;
             }
-            Do::Link(p) => {
+            Do::Replace(p) => {
                 let _lock = self.lib.lock()?;
-                self.lib.route(&self.items[self.selected], &p)?;
+                let item = self.items[self.selected].clone();
+                let backup = self.lib.replace(&item, &p)?;
                 self.reload(w, cx)?;
-                self.menu = Some(Menu::Link);
+                self.notice = format!("Linked. Old copy saved at {}", self.tilde(&backup));
+            }
+            Do::MainPlace(p) => {
+                let _lock = self.lib.lock()?;
+                let item = self.items[self.selected].clone();
+                self.lib.set_main(&item, &p)?;
+                self.reload(w, cx)?;
+                self.menu = Some(Menu::Places);
+            }
+            Do::Primary(p) => {
+                self.lib.config.primary = p;
+                self.persist()?;
+            }
+            Do::Keep(n) => {
+                let _lock = self.lib.lock()?;
+                let keep = self.items[n].clone();
+                let done = self.lib.merge(&keep, &self.items);
+                // Earlier copies may be linked even if a later one failed.
+                self.selected = n;
+                self.reload(w, cx)?;
+                let backups = done?;
+                self.notice = format!(
+                    "Linked to one copy. Replaced files saved at {}",
+                    backups
+                        .iter()
+                        .map(|b| self.tilde(b))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            Do::MergeSame => {
+                let _lock = self.lib.lock()?;
+                let mut count = 0;
+                let mut failed = None;
+                for name in self.same_skills() {
+                    let item = self.items.iter().find(|i| !i.prompt && i.name == name);
+                    let Some(n) = item.and_then(|i| self.lib.lead(&self.items, i)) else {
+                        continue;
+                    };
+                    let keep = self.items[n].clone();
+                    match self.lib.merge(&keep, &self.items) {
+                        Ok(_) => count += 1,
+                        Err(e) => failed = Some(e.context(format!("Could not link {name}"))),
+                    }
+                }
+                self.reload(w, cx)?;
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+                self.notice = format!(
+                    "Linked {count} skill{}. Old copies saved in ~/.ostrata/backups",
+                    if count == 1 { "" } else { "s" }
+                );
+            }
+            Do::Compare(n) => {
+                self.diff = if self.diff.as_ref().is_some_and(|(d, _)| *d == n) {
+                    None
+                } else {
+                    let text =
+                        sync::compare(self.items[self.selected].source(), self.items[n].source())?;
+                    Some((
+                        n,
+                        if text.is_empty() {
+                            "Same files. Only one of the copies is turned off.".into()
+                        } else {
+                            text
+                        },
+                    ))
+                };
+            }
+            Do::Adopt(n, p) => {
+                let _lock = self.lib.lock()?;
+                let item = self.items[n].clone();
+                self.lib.route(&item, &p)?;
+                self.reload(w, cx)?;
             }
             Do::Tag(t) => {
                 let _lock = self.lib.lock()?;
@@ -393,10 +763,17 @@ impl Workspace {
                     self.persist()?;
                 } else {
                     let _lock = self.lib.lock()?;
-                    self.lib.assign(&self.items[self.selected], &tag)?;
+                    let item = &self.items[self.selected];
+                    // Assigning toggles, and adding a tag twice must not remove it.
+                    if !self.lib.tags(item).contains(&tag) {
+                        self.lib.assign(item, &tag)?;
+                    }
                     self.menu = Some(Menu::Tag);
                 }
-                self.tag.update(cx, |s, c| s.set_value("", w, c));
+                self.tag.update(cx, |s, c| {
+                    s.set_value("", w, c);
+                    s.focus(w, c)
+                });
             }
             Do::Provider(p) => {
                 let ignored = &mut self.lib.config.ignored;
@@ -419,8 +796,19 @@ impl Workspace {
                 self.persist()?;
             }
             Do::Configure => {
-                self.configure(cx)?;
-                self.notice = "Repository saved".into();
+                ensure!(
+                    self.repo_state != RepoState::Checking,
+                    "Still checking GitHub. Try again in a moment."
+                );
+                if matches!(
+                    self.repo_state,
+                    RepoState::Found(Remote::Missing | Remote::Empty)
+                ) {
+                    self.create_repo(w, cx)?;
+                } else {
+                    self.configure(cx)?;
+                    self.saved_notice();
+                }
             }
             Do::Timer(enable) => {
                 let minutes = if enable {
@@ -434,9 +822,6 @@ impl Workspace {
             Do::Sync(preview, choice) => {
                 if self.settings {
                     self.configure(cx)?;
-                } else if self.lib.config.repo.is_empty() {
-                    self.settings = true;
-                    return Ok(());
                 }
                 self.job(None, preview, choice, w, cx);
             }
@@ -453,7 +838,46 @@ impl Workspace {
         }
         Ok(())
     }
+    fn saved_notice(&mut self) {
+        self.notice = if self.lib.config.selected.is_empty() {
+            "Repository connected. Now choose the tags to sync below.".into()
+        } else {
+            "Repository saved".into()
+        };
+    }
+    fn create_repo(&mut self, w: &mut Window, cx: &mut Cx) -> Result<()> {
+        let repo = sync::parse_repo(&self.repo.read(cx).value())?;
+        self.busy = true;
+        let created = repo.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { sync::prepare(&repo) });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |v, w, cx| {
+                v.busy = false;
+                let saved = result.and_then(|_| {
+                    v.repo_state = RepoState::Unknown;
+                    // The field may have been edited while GitHub was working.
+                    v.repo.update(cx, |s, c| s.set_value(created, w, c));
+                    v.configure(cx)
+                });
+                match saved {
+                    Ok(()) => v.saved_notice(),
+                    Err(e) => v.fail(e),
+                }
+                v.check_repo(Duration::ZERO, w, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
     fn configure(&mut self, cx: &App) -> Result<()> {
+        ensure!(
+            self.repo_state != RepoState::Found(Remote::Missing),
+            "This repository does not exist yet. Create it first."
+        );
         let mut copy = self.lib.clone();
         crate::configure(
             &mut copy,
@@ -520,7 +944,6 @@ impl Workspace {
 }
 impl Workspace {
     fn sidebar(&self, cx: &Cx) -> Div {
-        let q = self.search.read(cx).value().to_lowercase();
         let mut list = col()
             .id("items")
             .flex_1()
@@ -528,74 +951,47 @@ impl Workspace {
             .px_3()
             .gap_1()
             .overflow_y_scroll();
-        let mut count = 0;
-        for (n, item) in self.items.iter().enumerate() {
-            let labels = PROVIDERS
-                .iter()
-                .filter(|p| item.routes.iter().any(|r| r.provider == **p))
-                .map(|p| {
-                    if item
-                        .routes
-                        .iter()
-                        .any(|r| r.provider == **p && r.mode == "Disabled")
-                    {
-                        format!("{p} off")
-                    } else {
-                        p.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("  ·  ");
-            if self.prompts != item.prompt
-                || (!self.filter.is_empty()
-                    && !item.routes.iter().any(|r| r.provider == self.filter))
-                || !format!(
-                    "{} {} {labels} {:?}",
-                    item.name,
-                    item.description,
-                    self.lib.tags(item)
-                )
-                .to_lowercase()
-                .contains(&q)
-            {
-                continue;
+        let rows = self.visible(cx);
+        let count = rows.len();
+        let current = (self.selected < self.items.len()).then(|| self.lead(self.selected));
+        for n in rows {
+            let item = &self.items[n];
+            let group = self.group(n);
+            let mut marks = row().flex_wrap().gap_x_2().gap_y_1();
+            for p in PROVIDERS {
+                let mut routes = group
+                    .iter()
+                    .flat_map(|c| &self.items[*c].routes)
+                    .filter(|r| r.provider == p)
+                    .peekable();
+                if routes.peek().is_some() && (!item.prompt || item.path.exists()) {
+                    let on = routes.any(|r| !matches!(r.mode.as_str(), "Disabled" | "Off"));
+                    marks = marks.child(mark(p, on));
+                }
             }
-            count += 1;
-            let selected = self.selected == n && !self.settings;
-            let title = if item.prompt {
-                item.routes[0].provider.clone()
-            } else {
+            let assigned: Names = group
+                .iter()
+                .flat_map(|c| self.lib.tags(&self.items[*c]))
+                .collect();
+            let selected = current == Some(n) && !self.settings;
+            let title = if !item.prompt {
                 item.name.clone()
-            };
-            let subtitle = if item.prompt {
-                format!(
-                    "{}   ·   {}",
-                    item.name,
-                    if item.routes[0].linked {
-                        "Linked"
-                    } else if item.path.exists() {
-                        "Local"
-                    } else {
-                        "New"
-                    }
-                )
+            } else if !item.path.exists() {
+                format!("{} · no prompt yet", item.routes[0].provider)
+            } else if item.routes.len() > 1 {
+                "Global prompt".into()
             } else {
-                labels
+                format!("{} prompt", item.routes[0].provider)
             };
-            let enabled = !item.off();
-            let assigned = self
-                .lib
-                .tags(item)
-                .into_iter()
-                .collect::<Vec<_>>()
-                .join(", ");
+            let enabled = !item.off() && (!item.prompt || item.path.exists());
             let line = row()
                 .id(("item", n))
                 .cursor_pointer()
                 .flex_shrink_0()
                 .rounded_lg()
                 .px_3()
-                .h(px(60.))
+                .py_2()
+                .min_h(px(60.))
                 .border_1()
                 .border_color(rgb(if selected { 0x534035 } else { PANEL }))
                 .when(selected, |d| d.bg(rgb(0x30251f)))
@@ -618,16 +1014,27 @@ impl Workspace {
                                 }))
                                 .child(title),
                         )
-                        .child(hint(subtitle).truncate().text_size(px(11.5))),
+                        .child(marks)
+                        .when(!assigned.is_empty(), |d| {
+                            d.child(row().flex_wrap().gap_1().children(assigned.iter().map(|t| {
+                                div()
+                                    .max_w_full()
+                                    .rounded_sm()
+                                    .px(px(6.))
+                                    .bg(rgb(0x3a2b22))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(ACCENT))
+                                    .child(t.clone())
+                            })))
+                        })
+                        .when(group.len() > 1, |d| {
+                            d.child(
+                                hint(format!("{} separate copies", group.len()))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(WARN)),
+                            )
+                        }),
                 )
-                .when(!assigned.is_empty(), |d| {
-                    d.child(
-                        hint(assigned)
-                            .max_w(px(62.))
-                            .truncate()
-                            .text_color(rgb(ACCENT)),
-                    )
-                })
                 .when(!item.prompt, |d| {
                     d.child(
                         row()
@@ -635,6 +1042,11 @@ impl Workspace {
                             .py_2()
                             .cursor_pointer()
                             .child(switch(enabled))
+                            .tooltip(tip(if enabled {
+                                "Turn this skill off everywhere on this computer"
+                            } else {
+                                "Turn this skill on"
+                            }))
                             .on_click(cx.listener(move |v, _: &ClickEvent, w, c| {
                                 c.stop_propagation();
                                 v.act(Do::Toggle(n), w, c)
@@ -647,6 +1059,7 @@ impl Workspace {
         if count == 0 {
             list = list.child(hint("No matching files").p_4());
         }
+        let same = self.same_skills();
         col()
             .h_full()
             .w(px(306.))
@@ -674,6 +1087,7 @@ impl Workspace {
                     .child(spacer())
                     .child(
                         button("settings", "Settings", "settings", Do::Settings, cx)
+                            .tooltip(tip("Harnesses, GitHub repository, tags and schedule"))
                             .text_color(rgb(if self.settings { ACCENT } else { DIM })),
                     ),
             )
@@ -711,7 +1125,7 @@ impl Workspace {
                         button(
                             "filter",
                             if self.filter.is_empty() {
-                                "All providers"
+                                "All harnesses"
                             } else {
                                 &self.filter
                             },
@@ -719,43 +1133,367 @@ impl Workspace {
                             Do::Menu(Menu::Filter),
                             cx,
                         )
-                        .text_color(rgb(DIM)),
+                        .tooltip(tip("Show only what one harness uses"))
+                        .text_color(rgb(if self.filter.is_empty() {
+                            DIM
+                        } else {
+                            tone(&self.filter)
+                        })),
                     )
                     .child(spacer())
                     .when(!self.prompts, |d| {
                         d.child(
                             button("new", "New", "plus", Do::Menu(Menu::New), cx)
+                                .tooltip(tip(format!("Create a skill in {}", self.lib.main())))
                                 .text_color(rgb(ACCENT)),
                         )
                     }),
             )
+            .when(!same.is_empty() && !self.prompts, |d| {
+                d.child(
+                    col()
+                        .mx_4()
+                        .mb_2()
+                        .p_3()
+                        .gap_2()
+                        .rounded_lg()
+                        .bg(rgb(0x2b271a))
+                        .child(hint(match same.len() {
+                            1 => "1 skill has identical copies".to_owned(),
+                            n => format!("{n} skills have identical copies"),
+                        }))
+                        .child(
+                            button("merge-same", "Link them", "link", Do::MergeSame, cx)
+                                .bg(rgb(RAISED))
+                                .text_color(rgb(WARN))
+                                .tooltip(tip(format!(
+                                    "Keep one copy of each, in {} where possible, and replace the rest with links. Replaced copies are backed up. Affects: {}",
+                                    self.lib.main(),
+                                    same.join(", ")
+                                ))),
+                        ),
+                )
+            })
             .child(list)
+            .child(self.sync_bar(cx))
+    }
+    fn sync_bar(&self, cx: &Cx) -> Div {
+        let cfg = &self.lib.config;
+        let (status, control) = if cfg.repo.is_empty() {
+            (
+                "Not connected".into(),
+                button("sync", "Set up", "settings", Do::OpenSettings, cx)
+                    .tooltip(tip("Open Settings to choose or create a GitHub repository")),
+            )
+        } else if cfg.selected.is_empty() {
+            (
+                "No tags selected".into(),
+                button("sync", "Choose tags", "settings", Do::OpenSettings, cx)
+                    .tooltip(tip("Open Settings to choose which tags to sync")),
+            )
+        } else {
+            (
+                if cfg.scheduled {
+                    period(cfg.interval)
+                } else {
+                    "Manual only".into()
+                },
+                button("sync", "Sync now", "refresh-cw", Do::Sync(false, None), cx)
+                    .tooltip(tip(format!("Send and receive changes with {}", cfg.repo))),
+            )
+        };
+        row()
+            .p_4()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(
+                col()
+                    .gap_1()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        row()
+                            .child(dot(if cfg.scheduled { MINT } else { 0x656771 }))
+                            .child("GitHub sync"),
+                    )
+                    .child(hint(status).truncate()),
+            )
+            .child(control.bg(rgb(RAISED)))
+    }
+    /// Offer to turn separate copies into one file with links.
+    fn copies_card(&self, cx: &Cx) -> Option<Div> {
+        let item = self.items.get(self.selected)?;
+        let card = || {
+            col()
+                .p_4()
+                .gap_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(0x5c5030))
+                .bg(rgb(0x211f19))
+        };
+        if item.prompt && !item.path.exists() {
+            let p = item.routes[0].provider.clone();
+            let n = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| i.prompt && i.path.exists())
+                .max_by_key(|(_, i)| {
+                    (
+                        self.lib.place(i, self.lib.main()) == Place::Main,
+                        i.routes.len(),
+                    )
+                })?
+                .0;
+            let from = self.items[n].routes[0].provider.clone();
+            return Some(
+                card()
+                    .flex_row()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(format!(
+                        "{p} has no global prompt. Share the one {from} uses?"
+                    )))
+                    .child(
+                        primary("adopt", "Use the same prompt", Do::Adopt(n, p.clone()), cx)
+                            .tooltip(tip(format!(
+                                "Link {p} to the {from} prompt, so you edit one file for both"
+                            ))),
+                    ),
+            );
+        }
+        let same = *self.duplicates.get(key(item))?;
+        let all = copies(&self.items, item);
+        let lead = self.lib.lead(&self.items, item)?;
+        let mut card = card()
             .child(
                 row()
-                    .p_4()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if item.prompt {
+                                format!("{} separate global prompts", all.len())
+                            } else {
+                                format!("{} separate copies", all.len())
+                            }),
+                    )
+                    .child(badge(
+                        if same { "Identical" } else { "Different" },
+                        if same { MINT } else { WARN },
+                    )),
+            )
+            .child(hint(
+                "Pick the main one. The others become links to it, so you only edit one file. Replaced copies are backed up.",
+            ));
+        for n in all {
+            let copy = &self.items[n];
+            let here = n == self.selected;
+            let edited = copy
+                .path
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(|t| {
+                    chrono::DateTime::<chrono::Local>::from(t)
+                        .format("%b %d, %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            let mut owners = Names::new();
+            card = card.child(
+                row()
+                    .gap_3()
                     .child(
                         col()
-                            .gap_1()
                             .flex_1()
                             .min_w_0()
+                            .gap_1()
                             .child(
-                                row()
-                                    .child(dot(self.lib.config.scheduled))
-                                    .child("GitHub sync"),
+                                row().flex_wrap().gap_x_2().children(
+                                    copy.routes
+                                        .iter()
+                                        .filter(|r| owners.insert(r.provider.clone()))
+                                        .map(|r| mark(&r.provider, !copy.off())),
+                                ),
                             )
-                            .child(hint(if self.lib.config.scheduled {
-                                period(self.lib.config.interval)
-                            } else {
-                                "Background sync off".into()
-                            })),
+                            .child(
+                                hint(format!("{} · {edited}", self.tilde(copy.source())))
+                                    .truncate(),
+                            ),
                     )
+                    .when(!here && !same, |d| {
+                        d.child(
+                            button(
+                                format!("compare-{n}"),
+                                if self.diff.as_ref().is_some_and(|(d, _)| *d == n) {
+                                    "Hide changes"
+                                } else {
+                                    "Compare"
+                                },
+                                "",
+                                Do::Compare(n),
+                                cx,
+                            )
+                            .tooltip(tip("Show how this copy differs from the one shown below")),
+                        )
+                    })
+                    .child(if here {
+                        hint("Shown below").px_2()
+                    } else {
+                        div().child(
+                            button(format!("view-{n}"), "View", "eye", Do::Select(n), cx)
+                                .tooltip(tip("Open this copy in the editor below")),
+                        )
+                    })
                     .child(
-                        button("sync", "Sync", "refresh-cw", Do::Sync(false, None), cx)
-                            .bg(rgb(RAISED)),
+                        button(
+                            format!("keep-{n}"),
+                            "Keep this one",
+                            if n == lead { "star" } else { "" },
+                            Do::Keep(n),
+                            cx,
+                        )
+                        .bg(rgb(RAISED))
+                        .when(n == lead, |d| d.text_color(rgb(ACCENT)))
+                        .tooltip(tip(
+                            "Make this the main copy and replace the others with links to it",
+                        )),
                     ),
-            )
+            );
+        }
+        if let Some((_, text)) = &self.diff {
+            let mut lines = col()
+                .id("diff")
+                .max_h(px(190.))
+                .overflow_y_scroll()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(PANEL))
+                .text_size(px(12.));
+            for line in text.lines().take(400) {
+                lines = lines.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(match line.as_bytes().first() {
+                            Some(b'+') => MINT,
+                            Some(b'-') => 0xff9a87,
+                            _ => DIM,
+                        }))
+                        .child(line.to_owned()),
+                );
+            }
+            card = card.child(lines);
+        }
+        Some(card)
+    }
+    /// Clickable harness chips: one click turns the item on or off there.
+    fn chips(&self, item: &Item, cx: &Cx) -> Div {
+        let mut chips = row().flex_wrap().gap_2();
+        if item.prompt && !item.path.exists() {
+            return chips;
+        }
+        for p in PROVIDERS
+            .into_iter()
+            .filter(|p| self.lib.shown(p) && (!item.prompt || *p != "Agents"))
+        {
+            let place = self.lib.place(item, p);
+            let mode = item
+                .routes
+                .iter()
+                .find(|r| r.provider == p)
+                .map_or("Off", |r| r.mode.as_str());
+            let on = matches!(place, Place::Main | Place::Linked | Place::Inherited)
+                && !item.off()
+                && mode != "Disabled";
+            let (icon, text) = match place {
+                Place::Main if item.off() => ("star", "Click to turn the skill back on".into()),
+                Place::Linked if item.off() => ("link", "Click to turn the skill back on".into()),
+                Place::Main => (
+                    "star",
+                    format!(
+                        "Main copy: the real files are here. Click to turn off for {p}. If other harnesses link to it, the files move to one of them"
+                    ),
+                ),
+                Place::Linked => (
+                    "link",
+                    format!("Linked to the main copy. Click to turn off for {p}"),
+                ),
+                Place::Inherited => (
+                    "folder",
+                    format!(
+                        "{p} reads this from {}. Turn it off there",
+                        item.routes
+                            .iter()
+                            .find(|r| r.provider == p)
+                            .map(|r| self.tilde(&r.path))
+                            .unwrap_or_default()
+                    ),
+                ),
+                Place::Separate => (
+                    "copy",
+                    format!("{p} has its own separate copy. Click to view it"),
+                ),
+                Place::Broken => (
+                    "triangle-alert",
+                    format!("The link in {p} is broken. Click to repair it"),
+                ),
+                Place::Absent => ("", format!("Not used by {p}. Click to turn on with a link")),
+            };
+            let label = match place {
+                Place::Separate => "Own copy",
+                Place::Broken => "Broken link",
+                _ if mode == "Disabled" => "Disabled in config",
+                _ if !on => "Off",
+                _ => match mode {
+                    "Global" | "Auto" | "Shared" | "Unknown" => "On",
+                    other => other,
+                },
+            };
+            chips = chips.child(
+                row()
+                    .id(format!("chip-{p}"))
+                    .cursor_pointer()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if on {
+                        rgba((tone(p) << 8) | 0x88)
+                    } else {
+                        rgb(0x37393e)
+                    })
+                    .when(on, |d| d.bg(rgba((tone(p) << 8) | 0x1c)))
+                    .hover(|d| d.bg(rgb(0x32353b)))
+                    .px_2()
+                    .h(px(29.))
+                    .text_size(px(12.))
+                    .text_color(rgb(if on { tone(p) } else { DIM }))
+                    .child(dot(if on { tone(p) } else { 0x484b54 }))
+                    .child(p)
+                    .when(!icon.is_empty(), |d| {
+                        d.child(glyph(icon).size(px(12.)).text_color(rgb(if on {
+                            tone(p)
+                        } else {
+                            DIM
+                        })))
+                    })
+                    .child(
+                        hint(label).when(matches!(place, Place::Separate | Place::Broken), |d| {
+                            d.text_color(rgb(WARN))
+                        }),
+                    )
+                    .tooltip(tip(text))
+                    .on_click(
+                        cx.listener(move |v, _: &ClickEvent, w, c| {
+                            v.act(Do::Place(p.into()), w, c)
+                        }),
+                    ),
+            );
+        }
+        chips.child(
+            button("places", "Manage", "settings-2", Do::Menu(Menu::Places), cx)
+                .text_color(rgb(ACCENT))
+                .tooltip(tip(
+                    "Choose which harness holds the main copy and replace separate copies",
+                )),
+        )
     }
     fn document(&self, cx: &Cx) -> Div {
         let Some(item) = self.items.get(self.selected) else {
@@ -777,36 +1515,7 @@ impl Workspace {
         };
         let tags = self.lib.tags(item);
         let dirty = self.dirty(cx);
-        let mut routes = row().flex_wrap().gap_2();
-        let mut seen = Names::new();
-        for r in &item.routes {
-            if !seen.insert(r.provider.clone()) {
-                continue;
-            }
-            let tone = match r.mode.as_str() {
-                "Auto" | "Global" => MINT,
-                "Manual" => ACCENT,
-                _ => DIM,
-            };
-            routes = routes.child(
-                row()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(0x37393e))
-                    .px_2()
-                    .h(px(29.))
-                    .text_size(px(12.))
-                    .child(r.provider.clone())
-                    .when(r.linked, |d| {
-                        d.child(glyph("link").size(px(12.)).text_color(rgb(DIM)))
-                    })
-                    .child(hint(r.mode.clone()).text_color(rgb(tone))),
-            );
-        }
-        let path = item
-            .path
-            .to_string_lossy()
-            .replace(&*self.lib.data.parent().unwrap().to_string_lossy(), "~");
+        let path = self.tilde(&item.path);
         col()
             .size_full()
             .child(
@@ -818,12 +1527,22 @@ impl Workspace {
                     .border_color(rgb(LINE))
                     .child(glyph("folder").text_color(rgb(DIM)))
                     .child(hint(path).flex_1().truncate())
-                    .child(button("reload", "", "refresh-cw", Do::Reload, cx).text_color(rgb(DIM)))
+                    .child(
+                        button("reload", "", "refresh-cw", Do::Reload, cx)
+                            .tooltip(tip("Reload files from disk"))
+                            .text_color(rgb(DIM)),
+                    )
                     .when(dirty, |d| {
-                        d.child(button("discard", "Discard", "", Do::Discard, cx))
+                        d.child(
+                            button("discard", "Discard", "", Do::Discard, cx)
+                                .tooltip(tip("Drop unsaved changes")),
+                        )
                     })
                     .child(
                         primary("save", "Save", Do::Save, cx)
+                            .tooltip(tip(
+                                "Save this file (Ctrl+S). Linked harnesses see it at once",
+                            ))
                             .when(!dirty && item.path.exists(), |d| {
                                 d.bg(rgb(RAISED)).text_color(rgb(DIM))
                             }),
@@ -834,6 +1553,7 @@ impl Workspace {
                     .px_6()
                     .py_5()
                     .gap_3()
+                    .flex_shrink_0()
                     .child(
                         row()
                             .child(
@@ -841,7 +1561,13 @@ impl Workspace {
                                     .text_size(px(27.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .truncate()
-                                    .child(item.name.clone()),
+                                    .child(if !item.prompt {
+                                        item.name.clone()
+                                    } else if item.routes.len() > 1 {
+                                        "Global prompt".into()
+                                    } else {
+                                        format!("{} prompt", item.routes[0].provider)
+                                    }),
                             )
                             .child(spacer())
                             .when(!item.prompt, |d| {
@@ -857,6 +1583,9 @@ impl Workspace {
                                         Do::Menu(Menu::Tag),
                                         cx,
                                     )
+                                    .tooltip(tip(
+                                        "Tags decide which skills sync to which computers",
+                                    ))
                                     .bg(rgb(0x30251f))
                                     .text_color(rgb(ACCENT)),
                                 )
@@ -874,12 +1603,8 @@ impl Workspace {
                             .truncate(),
                         )
                     })
-                    .child(
-                        routes.child(
-                            button("link", "Link to", "link", Do::Menu(Menu::Link), cx)
-                                .text_color(rgb(ACCENT)),
-                        ),
-                    ),
+                    .child(self.chips(item, cx))
+                    .children(self.copies_card(cx)),
             )
             .child(
                 col()
@@ -956,18 +1681,44 @@ impl Workspace {
                 .child(text.to_owned())
         };
         let mut providers = row().flex_wrap();
+        let mut mains = row().flex_wrap();
         for p in PROVIDERS {
+            let on = self.lib.shown(p);
             providers = providers.child(
                 button(
                     format!("provider-{p}"),
                     p,
-                    if self.lib.shown(p) { "check" } else { "" },
+                    if on { "check" } else { "" },
                     Do::Provider(p.into()),
                     cx,
                 )
                 .bg(rgb(RAISED))
-                .text_color(rgb(if self.lib.shown(p) { MINT } else { DIM })),
+                .text_color(rgb(if on { tone(p) } else { DIM }))
+                .tooltip(tip(if on {
+                    format!("Hide {p} from the library. Its files stay untouched")
+                } else {
+                    format!("Show {p} in the library")
+                })),
             );
+            if on {
+                let main = self.lib.main() == p;
+                mains = mains.child(
+                    button(
+                        format!("main-{p}"),
+                        p,
+                        if main { "star" } else { "" },
+                        Do::Primary(p.into()),
+                        cx,
+                    )
+                    .bg(rgb(RAISED))
+                    .when(main, |d| d.border_1().border_color(rgb(tone(p))))
+                    .text_color(rgb(if main { tone(p) } else { DIM }))
+                    .tooltip(tip(format!(
+                        "Keep real files in {}",
+                        self.tilde(&self.lib.roots[p].join("skills"))
+                    ))),
+                );
+            }
         }
         let mut tags = row().flex_wrap();
         for tag in &cfg.tags {
@@ -981,7 +1732,12 @@ impl Workspace {
                     cx,
                 )
                 .bg(rgb(RAISED))
-                .text_color(rgb(if on { ACCENT } else { DIM })),
+                .text_color(rgb(if on { ACCENT } else { DIM }))
+                .tooltip(tip(if on {
+                    "Synced with this computer. Click to stop syncing this tag here"
+                } else {
+                    "Not synced. Click to sync this tag with this computer"
+                })),
             );
         }
         let m = self
@@ -991,34 +1747,112 @@ impl Workspace {
             .trim()
             .parse::<u32>()
             .unwrap_or(0);
+        let typed = self.repo.read(cx).value().trim().to_owned();
+        let changed = sync::parse_repo(&typed).unwrap_or(typed) != cfg.repo
+            || self.directory.read(cx).value().trim() != cfg.directory;
+        let (label, ready, color, status) = match &self.repo_state {
+            RepoState::Unknown => (
+                "Save",
+                false,
+                DIM,
+                "Type owner/repository or paste a GitHub link.".into(),
+            ),
+            RepoState::Checking => ("Checking…", false, DIM, "Looking on GitHub…".into()),
+            RepoState::Invalid(e) => ("Save", false, WARN, e.clone()),
+            RepoState::Found(Remote::Missing) => (
+                "Create private repo",
+                true,
+                WARN,
+                "Not found with your GitHub account. You can create it now.".into(),
+            ),
+            RepoState::Found(Remote::Empty) => (
+                "Initialize and save",
+                true,
+                WARN,
+                "This repository is empty. It needs a first commit before syncing.".into(),
+            ),
+            RepoState::Found(Remote::Ready { private, writable }) => (
+                if changed { "Save" } else { "Saved" },
+                changed,
+                if *writable { MINT } else { WARN },
+                format!(
+                    "Found {} repository{}",
+                    if *private { "private" } else { "public" },
+                    if *writable {
+                        "."
+                    } else {
+                        ", but you cannot write to it. Uploads will fail."
+                    }
+                ),
+            ),
+            RepoState::Failed(e) => ("Save", changed, 0xff9a87, format!("Could not check: {e}")),
+        };
         let repository = row()
-            .child(div().flex_1().child(Input::new(&self.repo)))
-            .child(hint("/"))
-            .child(div().w(px(160.)).child(Input::new(&self.directory)))
-            .child(button("configure", "Save", "", Do::Configure, cx).bg(rgb(RAISED)));
+            .items_end()
+            .child(
+                col()
+                    .flex_1()
+                    .gap_1()
+                    .child(hint("Repository"))
+                    .child(Input::new(&self.repo)),
+            )
+            .child(
+                col()
+                    .w(px(160.))
+                    .gap_1()
+                    .child(hint("Folder inside it"))
+                    .child(Input::new(&self.directory)),
+            )
+            .child(if ready {
+                primary("configure", label, Do::Configure, cx).tooltip(tip(match label {
+                    "Save" => "Use this repository for sync",
+                    "Initialize and save" => {
+                        "Add a README as the first commit, then use this repository"
+                    }
+                    _ => "Create it on GitHub with your gh account, then use it for sync",
+                }))
+            } else {
+                row()
+                    .id("configure")
+                    .h(px(32.))
+                    .px_4()
+                    .rounded_md()
+                    .bg(rgb(RAISED))
+                    .text_size(px(13.))
+                    .text_color(rgb(DIM))
+                    .child(label)
+            });
+        let status = row()
+            .child(dot(color))
+            .child(hint(status).flex_1().min_w_0());
         let commands = row()
             .flex_wrap()
-            .when(self.lib.shown("Claude"), |d| {
+            .when(self.lib.shown(self.lib.peer()), |d| {
                 d.child(
                     button(
                         "links",
-                        "Create missing Claude links",
+                        format!("Link synced skills to {}", self.lib.peer()),
                         if cfg.links { "check" } else { "plus" },
                         Do::Links,
                         cx,
                     )
+                    .tooltip(tip(format!(
+                        "After a sync, also turn synced skills on in {}",
+                        self.lib.peer()
+                    )))
                     .text_color(rgb(if cfg.links { MINT } else { DIM })),
                 )
             })
             .child(spacer())
-            .child(button(
-                "preview",
-                "Preview",
-                "search",
-                Do::Sync(true, None),
-                cx,
-            ))
-            .child(primary("run", "Sync now", Do::Sync(false, None), cx));
+            .child(
+                button("preview", "Preview", "search", Do::Sync(true, None), cx).tooltip(tip(
+                    "List what a sync would change, without changing anything",
+                )),
+            )
+            .child(
+                primary("run", "Sync now", Do::Sync(false, None), cx)
+                    .tooltip(tip("Send and receive changes for the selected tags")),
+            );
         let add_tag = row()
             .child(div().w(px(240.)).child(Input::new(&self.tag)))
             .child(button("add-tag", "Create tag", "plus", Do::AddTag, cx).bg(rgb(RAISED)));
@@ -1035,7 +1869,10 @@ impl Workspace {
             }))
             .child(spacer())
             .when(cfg.scheduled, |d| {
-                d.child(button("stop", "Turn off", "", Do::Timer(false), cx))
+                d.child(
+                    button("stop", "Turn off", "", Do::Timer(false), cx)
+                        .tooltip(tip("Stop syncing in the background")),
+                )
             })
             .child(primary(
                 "start",
@@ -1053,9 +1890,10 @@ impl Workspace {
         ));
         let mut page=col().id("prefs").size_full().overflow_y_scroll().px_8().py_5()
             .child(row().child(div().text_size(px(25.)).font_weight(FontWeight::SEMIBOLD).child("Settings")).child(spacer()).child(button("done","Done","check",Do::Settings,cx)))
-            .child(block().child(head("Visible providers")).child(hint("Choose which providers appear in the library and link menus.")).child(providers))
-            .child(block().child(head("GitHub repository")).child(repository).child(commands))
-            .child(block().child(head("Tags to sync")).child(hint("Choose folders to sync. Preview finds existing tags in your repository.")).child(tags).child(add_tag))
+            .child(block().child(head("Visible harnesses")).child(hint("Choose which harnesses appear in the library.")).child(providers))
+            .child(block().child(head("Main harness")).child(hint("Real files live here and other harnesses link to them. Applies to new, downloaded and merged skills. To move an existing one, open it and use Manage.")).child(mains))
+            .child(block().child(head("GitHub repository")).child(repository).child(status).child(commands))
+            .child(block().child(head("Tags to sync")).child(hint("Skills with a checked tag sync with this computer. Preview finds tags already in your repository.")).child(tags).child(add_tag))
             .child(block().child(timer).child(hint("Runs while Ostrata is closed. Notifications appear only when files or links change.")).child(frequency))
             .when(!self.report.time.is_empty(),|d|d.child(block().child(head(&format!("Sync report   ·   {}",self.report.time))).child(hint(self.report.summary()))));
         for c in &self.report.conflicts {
@@ -1073,6 +1911,7 @@ impl Workspace {
                                     Do::Sync(false, Some((c.key.clone(), true))),
                                     cx,
                                 )
+                                .tooltip(tip("Overwrite the GitHub version with this computer's"))
                                 .bg(rgb(RAISED)),
                             )
                             .child(
@@ -1083,6 +1922,7 @@ impl Workspace {
                                     Do::Sync(false, Some((c.key.clone(), false))),
                                     cx,
                                 )
+                                .tooltip(tip("Overwrite this computer's version with GitHub's"))
                                 .bg(rgb(RAISED)),
                             ),
                     ),
@@ -1108,7 +1948,7 @@ impl Workspace {
         match m {
             Menu::Filter => {
                 panel = panel.top(px(196.)).left(px(14.)).child(
-                    button("all", "All providers", "", Do::Filter(String::new()), cx)
+                    button("all", "All harnesses", "", Do::Filter(String::new()), cx)
                         .justify_start(),
                 );
                 for p in PROVIDERS.into_iter().filter(|p| self.lib.shown(p)) {
@@ -1120,6 +1960,7 @@ impl Workspace {
                             Do::Filter(p.into()),
                             cx,
                         )
+                        .text_color(rgb(tone(p)))
                         .justify_start(),
                     )
                 }
@@ -1128,7 +1969,7 @@ impl Workspace {
                 panel = panel
                     .left(px(15.))
                     .top(px(196.))
-                    .child("Create a skill")
+                    .child(format!("Create a skill in {}", self.lib.main()))
                     .child(Input::new(&self.name))
                     .child(primary("create", "Create", Do::Create, cx))
             }
@@ -1158,65 +1999,64 @@ impl Workspace {
                         .child(button("create-tag", "Add", "plus", Do::AddTag, cx)),
                 );
             }
-            Menu::Link => {
+            Menu::Places => {
                 panel = panel
+                    .w(px(420.))
                     .top(px(196.))
                     .left(px(330.))
-                    .child(hint("Link this source to another provider"));
+                    .child("Where this lives")
+                    .child(hint(
+                        "One harness holds the real files (the main copy). The others link to it.",
+                    ));
                 if let Some(item) = self.items.get(self.selected) {
                     for p in PROVIDERS
                         .into_iter()
                         .filter(|p| self.lib.shown(p) && (!item.prompt || *p != "Agents"))
                     {
-                        let dest = if item.prompt {
-                            self.lib.prompt(p)
-                        } else {
-                            self.lib.skill(p, &item.name)
-                        };
-                        let source = if item.prompt {
-                            &item.path
-                        } else {
-                            item.folder()
-                        };
-                        let same = dest.canonicalize().ok().as_deref() == Some(source);
-                        if !exists(&dest) || (same && dest.is_symlink()) {
-                            panel = panel.child(
+                        let place = self.lib.place(item, p);
+                        let line = row()
+                            .min_h(px(32.))
+                            .child(dot(tone(p)))
+                            .child(div().w(px(76.)).text_color(rgb(tone(p))).child(p))
+                            .child(
+                                hint(match place {
+                                    Place::Main => "Main copy",
+                                    Place::Linked => "Linked",
+                                    Place::Inherited => "Reads another folder",
+                                    Place::Separate => "Separate copy",
+                                    Place::Broken => "Broken link",
+                                    Place::Absent => "Off",
+                                })
+                                .flex_1(),
+                            );
+                        panel = panel.child(match place {
+                            Place::Main => line.child(glyph("star").text_color(rgb(tone(p)))),
+                            Place::Separate => line.child(
                                 button(
-                                    format!("link-{p}"),
-                                    format!("{} {p}", if same { "Unlink" } else { "Link to" }),
+                                    format!("replace-{p}"),
+                                    "Replace with link",
                                     "link",
-                                    Do::Link(p.into()),
+                                    Do::Replace(p.into()),
                                     cx,
                                 )
-                                .justify_start(),
-                            );
-                        } else if item.prompt
-                            && !same
-                            && dest.is_file()
-                            && !dest.is_symlink()
-                            && source.is_file()
-                        {
-                            panel = panel.child(
+                                .text_color(rgb(WARN))
+                                .tooltip(tip(format!(
+                                    "Remove the copy in {p} and link to the one you are viewing. The old copy is backed up"
+                                ))),
+                            ),
+                            _ => line.child(
                                 button(
-                                    format!("backup-{p}"),
-                                    format!("Back up & link {p}"),
-                                    "link",
-                                    Do::Backup(p.into()),
+                                    format!("make-main-{p}"),
+                                    "Make main",
+                                    "star",
+                                    Do::MainPlace(p.into()),
                                     cx,
                                 )
-                                .justify_start()
-                                .text_color(rgb(ACCENT)),
-                            );
-                        } else {
-                            panel = panel.child(
-                                hint(format!(
-                                    "{p}   ·   {}",
-                                    if same { "Source" } else { "Already has a file" }
-                                ))
-                                .px_2()
-                                .py_1(),
-                            );
-                        }
+                                .tooltip(tip(format!(
+                                    "Move the real files to {p} and leave a link where they were"
+                                ))),
+                            ),
+                        });
                     }
                 }
             }
@@ -1243,28 +2083,39 @@ impl Workspace {
 }
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Cx) -> impl IntoElement {
-        let mut main = col().flex_1().min_w_0().h_full();
-        if self.busy || !self.notice.is_empty() {
-            main = main.child(
-                row()
-                    .px_5()
-                    .py_2()
-                    .bg(rgb(0x302822))
-                    .text_color(rgb(if self.error { 0xff9a87 } else { ACCENT }))
-                    .child(div().flex_1().truncate().child(if self.busy {
-                        "Working…".into()
-                    } else {
-                        self.notice.clone()
-                    }))
-                    .child(button("dismiss", "", "x", Do::Close, cx)),
-            );
-        }
+        let mut main = col().relative().flex_1().min_w_0().h_full();
         if self.settings {
             main = main.child(self.preferences(cx))
         } else {
             main = main.child(self.document(cx))
         }
+        if self.busy || !self.notice.is_empty() {
+            main = main.child(
+                row()
+                    .id("notice")
+                    .absolute()
+                    .bottom(px(52.))
+                    .left_6()
+                    .right_6()
+                    .occlude()
+                    .rounded_lg()
+                    .shadow_lg()
+                    .border_1()
+                    .border_color(rgb(0x5a4638))
+                    .px_5()
+                    .py_2()
+                    .bg(rgb(0x302822))
+                    .text_color(rgb(if self.error { 0xff9a87 } else { ACCENT }))
+                    .child(div().flex_1().min_w_0().child(if self.busy {
+                        "Working…".into()
+                    } else {
+                        self.notice.clone()
+                    }))
+                    .child(button("dismiss", "", "x", Do::Close, cx).tooltip(tip("Dismiss"))),
+            );
+        }
         row()
+            .track_focus(&self.focus)
             .relative()
             .size_full()
             .gap_0()

@@ -27,27 +27,39 @@ enum Cmd {
     Status,
     Create {
         name: String,
-        #[arg(default_value = "Codex")]
-        provider: String,
+        provider: Option<String>,
     },
     /// Open a skill or @prompt in your terminal editor.
     Edit {
         name: String,
-        #[arg(default_value = "Codex")]
-        provider: String,
+        provider: Option<String>,
     },
     Toggle {
         name: String,
-        #[arg(default_value = "Codex")]
-        provider: String,
+        provider: Option<String>,
     },
     /// Link a skill or @prompt from one provider to another.
     Link {
         name: String,
         from: String,
         to: String,
+        /// Back up a separate copy at the destination and replace it with a link.
         #[arg(long)]
         backup: bool,
+    },
+    /// Keep one harness's copy of a skill or @prompt and link all others to it.
+    Merge {
+        name: String,
+        provider: Option<String>,
+    },
+    /// Move the real files of a skill or @prompt to another harness.
+    Move {
+        name: String,
+        to: String,
+    },
+    /// Show or choose the harness that holds the main copies.
+    Main {
+        provider: Option<String>,
     },
     Unlink {
         name: String,
@@ -57,10 +69,9 @@ enum Cmd {
     Tag {
         name: String,
         tag: String,
-        #[arg(default_value = "Codex")]
-        provider: String,
+        provider: Option<String>,
     },
-    /// Choose an owner/repository and comma-separated tags to sync.
+    /// Choose a repository (owner/name or GitHub link) and comma-separated tags to sync.
     Configure {
         repo: String,
         #[arg(long, default_value = "skills")]
@@ -69,6 +80,9 @@ enum Cmd {
         tags: Vec<String>,
         #[arg(long)]
         no_links: bool,
+        /// Create the repository (private) if it does not exist.
+        #[arg(long)]
+        create: bool,
     },
     Sync {
         #[arg(long)]
@@ -132,15 +146,16 @@ fn main() -> Result<()> {
         }
         Cmd::Create { name, provider } => {
             let _l = lib.lock()?;
+            let provider = provider.unwrap_or_else(|| lib.main().into());
             ensure!(lib.roots.contains_key(&provider), "Unknown provider");
             println!("{}", lib.create(&name, &provider)?.display())
         }
         Cmd::Toggle { name, provider } => {
             let _l = lib.lock()?;
-            lib.find(&name, &provider)?.toggle()?;
+            find(&lib, &name, provider)?.toggle()?;
         }
         Cmd::Edit { name, provider } => {
-            let item = lib.find(&name, &provider)?;
+            let item = find(&lib, &name, provider)?;
             let old = item.text()?;
             let scratch = tempfile::Builder::new().suffix(".md").tempfile()?;
             std::fs::write(scratch.path(), &old)?;
@@ -177,17 +192,54 @@ fn main() -> Result<()> {
             let _l = lib.lock()?;
             let item = lib.find(&name, &from)?;
             ensure!(lib.roots.contains_key(&to), "Unknown provider");
-            let dest = if item.prompt {
-                lib.prompt(&to)
-            } else {
-                lib.skill(&to, &item.name)
-            };
-            if backup && item.prompt && exists(&dest) {
-                println!("Saved {}", lib.backup_prompt(&item, &to)?.display());
+            let dest = lib.location(&item, &to);
+            if backup && lib.place(&item, &to) == Place::Separate {
+                println!("Saved {}", lib.replace(&item, &to)?.display());
                 return Ok(());
             }
             ensure!(!exists(&dest), "Destination already exists");
             lib.route(&item, &to)?;
+        }
+        Cmd::Merge { name, provider } => {
+            let _l = lib.lock()?;
+            let items = lib.items()?;
+            let mut keep = find(&lib, &name, provider.clone())?;
+            if provider.is_none() {
+                let all = copies(&items, &keep);
+                if let Some(n) = all.iter().find(|n| {
+                    items[**n].off() != keep.off()
+                        || !sync::identical(items[**n].source(), keep.source())
+                }) {
+                    println!("{}", sync::compare(keep.source(), items[*n].source())?);
+                    anyhow::bail!(
+                        "Copies differ. Say which one to keep: ostrata merge {name} <provider>"
+                    );
+                }
+                if let Some(n) = lib.lead(&items, &keep) {
+                    keep = items[n].clone();
+                }
+            }
+            for backup in lib.merge(&keep, &items)? {
+                println!("Saved {}", backup.display());
+            }
+        }
+        Cmd::Move { name, to } => {
+            let _l = lib.lock()?;
+            let item = find(&lib, &name, None)?;
+            ensure!(
+                copies(&lib.items()?, &item).len() < 2,
+                "{name} has separate copies. Merge them first."
+            );
+            lib.set_main(&item, &to)?;
+        }
+        Cmd::Main { provider } => {
+            if let Some(p) = provider {
+                let _l = lib.lock()?;
+                ensure!(lib.roots.contains_key(&p), "Unknown provider");
+                lib.config.primary = p;
+                lib.persist()?;
+            }
+            println!("{}", lib.main());
         }
         Cmd::Unlink { name, provider } => {
             let _l = lib.lock()?;
@@ -206,14 +258,18 @@ fn main() -> Result<()> {
             provider,
         } => {
             let _l = lib.lock()?;
-            lib.assign(&lib.find(&name, &provider)?, &tag)?;
+            lib.assign(&find(&lib, &name, provider)?, &tag)?;
         }
         Cmd::Configure {
             repo,
             directory,
             tags,
             no_links,
+            create,
         } => {
+            if create {
+                sync::prepare(&sync::parse_repo(&repo)?)?;
+            }
             let _l = lib.lock()?;
             configure(&mut lib, repo, directory)?;
             lib.config.selected = tags.into_iter().collect();
@@ -258,7 +314,20 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+fn find(lib: &Library, name: &str, provider: Option<String>) -> Result<Item> {
+    if let Some(p) = provider {
+        return lib.find(name, &p);
+    }
+    lib.find(name, lib.main()).or_else(|e| {
+        PROVIDERS
+            .into_iter()
+            .find_map(|p| lib.find(name, p).ok())
+            .ok_or(e)
+    })
+}
 fn configure(lib: &mut Library, repo: String, directory: String) -> Result<()> {
+    let repo = sync::parse_repo(&repo)?;
+    let directory = directory.trim_matches('/').to_owned();
     if lib.config.repo != repo || lib.config.directory != directory {
         if !lib.config.repo.is_empty() {
             lib.config.removed.clear();

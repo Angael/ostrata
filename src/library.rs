@@ -23,6 +23,8 @@ pub struct Config {
     pub removed: Names,
     pub assigned: BTreeMap<String, Names>,
     pub sources: BTreeMap<String, PathBuf>,
+    /// Harness whose folder holds the real files. The others link to it.
+    pub primary: String,
     pub links: bool,
     pub interval: u32,
     pub scheduled: bool,
@@ -38,6 +40,7 @@ impl Default for Config {
             removed: Names::new(),
             assigned: Default::default(),
             sources: Default::default(),
+            primary: "Codex".into(),
             links: true,
             interval: 720,
             scheduled: false,
@@ -58,6 +61,20 @@ pub struct Route {
     pub linked: bool,
     pub mode: String,
 }
+/// How one harness sees a skill or prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Holds the real files.
+    Main,
+    Linked,
+    /// Read through another harness's folder or a custom directory.
+    Inherited,
+    /// Has its own, separate file or folder with this name.
+    Separate,
+    /// Holds a link whose target is gone.
+    Broken,
+    Absent,
+}
 #[derive(Clone, Debug)]
 pub struct Item {
     pub name: String,
@@ -72,6 +89,14 @@ impl Item {
     }
     pub fn folder(&self) -> &Path {
         self.path.parent().unwrap()
+    }
+    /// The real file (prompts) or folder (skills) that links point to.
+    pub fn source(&self) -> &Path {
+        if self.prompt {
+            &self.path
+        } else {
+            self.folder()
+        }
     }
     pub fn text(&self) -> Result<String> {
         match fs::read_to_string(&self.path) {
@@ -110,6 +135,20 @@ impl Item {
 }
 pub fn exists(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
+}
+/// Every separate copy of a skill, or every existing global prompt.
+pub fn copies(items: &[Item], item: &Item) -> Vec<usize> {
+    (0..items.len())
+        .filter(|n| {
+            let i = &items[*n];
+            i.prompt == item.prompt
+                && if i.prompt {
+                    i.path.exists()
+                } else {
+                    i.name == item.name
+                }
+        })
+        .collect()
 }
 pub fn valid(name: &str) -> Result<()> {
     ensure!(
@@ -172,6 +211,56 @@ pub fn unlink(path: &Path) -> Result<()> {
         return Ok(());
     }
     fs::remove_file(path)?;
+    Ok(())
+}
+/// Move a file or folder, also across filesystems.
+fn relocate(src: &Path, dst: &Path) -> Result<()> {
+    ensure!(!exists(dst), "{} already exists", dst.display());
+    fs::create_dir_all(dst.parent().context("Missing parent")?)?;
+    match fs::rename(src, dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+        other => return Ok(other?),
+    }
+    let copy = || -> Result<()> {
+        for e in walkdir::WalkDir::new(src) {
+            let e = e?;
+            let to = match e.path().strip_prefix(src)? {
+                rel if rel.as_os_str().is_empty() => dst.to_owned(),
+                rel => dst.join(rel),
+            };
+            if e.file_type().is_dir() {
+                fs::create_dir(&to)?;
+            } else {
+                ensure!(
+                    e.file_type().is_file(),
+                    "Cannot move the link at {}",
+                    e.path().display()
+                );
+                fs::copy(e.path(), &to)?;
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = copy() {
+        let _ = if dst.is_dir() {
+            fs::remove_dir_all(dst)
+        } else {
+            fs::remove_file(dst)
+        };
+        return Err(e);
+    }
+    if src.is_dir() {
+        fs::remove_dir_all(src)?
+    } else {
+        fs::remove_file(src)?
+    }
+    Ok(())
+}
+fn relink(source: &Path, links: &[PathBuf]) -> Result<()> {
+    for l in links {
+        unlink(l)?;
+        link(source, l)?;
+    }
     Ok(())
 }
 fn yaml(path: &Path) -> serde_yaml_ng::Value {
@@ -250,6 +339,10 @@ impl Library {
     pub fn create(&self, name: &str, p: &str) -> Result<PathBuf> {
         valid(name)?;
         let folder = self.skill(p, name);
+        ensure!(
+            !exists(&folder),
+            "A skill called {name} already exists in {p}"
+        );
         fs::create_dir_all(folder.parent().unwrap())?;
         fs::create_dir(&folder)?;
         let path = folder.join(SKILL);
@@ -303,48 +396,233 @@ impl Library {
             .cloned()
             .unwrap_or_default()
     }
-    pub fn backup_prompt(&self, item: &Item, p: &str) -> Result<PathBuf> {
-        ensure!(
-            item.prompt && item.path.is_file() && self.roots.contains_key(p) && p != "Agents",
-            "Save the source prompt first"
-        );
-        let dest = self.prompt(p);
-        ensure!(
-            dest.is_file() && !dest.is_symlink() && dest.canonicalize()? != item.path,
-            "Destination changed. Reload first."
-        );
-        let backup = dest.with_extension(format!(
-            "md.ostrata-{}.bak",
-            chrono::Utc::now().timestamp_millis()
-        ));
-        ensure!(!exists(&backup), "Backup already exists");
-        fs::rename(&dest, &backup)?;
-        if let Err(e) = link(&item.path, &dest) {
-            fs::rename(&backup, &dest)?;
-            return Err(e);
-        }
-        Ok(backup)
+    /// Harness that new, downloaded and merged skills belong to.
+    pub fn main(&self) -> &str {
+        let preferred = self.config.primary.as_str();
+        PROVIDERS
+            .into_iter()
+            .find(|p| *p == preferred && self.shown(p))
+            .or_else(|| PROVIDERS.into_iter().find(|p| self.shown(p)))
+            .unwrap_or("Codex")
     }
-    pub fn route(&self, item: &Item, p: &str) -> Result<()> {
+    /// Harness that synced skills are also linked into.
+    pub fn peer(&self) -> &'static str {
+        if self.main() == "Claude" {
+            "Codex"
+        } else {
+            "Claude"
+        }
+    }
+    /// Where a harness keeps (or would keep) this skill or prompt.
+    pub fn location(&self, item: &Item, p: &str) -> PathBuf {
+        if item.prompt {
+            self.prompt(p)
+        } else {
+            self.skill(p, &item.name)
+        }
+    }
+    /// This harness's own paths that resolve to the item.
+    fn own(&self, item: &Item, p: &str) -> Vec<PathBuf> {
+        let mut paths = vec![self.location(item, p)];
+        for r in &item.routes {
+            if r.provider == p && r.path.starts_with(&self.roots[p]) && !paths.contains(&r.path) {
+                paths.push(r.path.clone());
+            }
+        }
+        paths.retain(|l| l.canonicalize().is_ok_and(|l| l == item.source()));
+        paths
+    }
+    pub fn place(&self, item: &Item, p: &str) -> Place {
+        let own = self.own(item, p);
+        if !own.is_empty() {
+            return if own.iter().all(|l| l.is_symlink()) {
+                Place::Linked
+            } else {
+                Place::Main
+            };
+        }
+        let dest = self.location(item, p);
+        if dest.exists() {
+            Place::Separate
+        } else if exists(&dest) {
+            Place::Broken
+        } else if item.path.exists() && item.routes.iter().any(|r| r.provider == p) {
+            Place::Inherited
+        } else {
+            Place::Absent
+        }
+    }
+    /// Every known link to the item, including those of hidden harnesses.
+    fn links(&self, item: &Item) -> Vec<PathBuf> {
+        let mut all: Vec<_> = item.routes.iter().map(|r| r.path.clone()).collect();
+        for p in PROVIDERS {
+            all.extend(self.own(item, p));
+        }
+        all.sort();
+        all.dedup();
+        all.retain(|l| l.is_symlink() && l.canonicalize().is_ok_and(|l| l == item.source()));
+        all
+    }
+    fn retarget(&mut self, name: &str, from: &Path, to: &Path) -> Result<()> {
+        if self.config.sources.get(name).is_some_and(|s| s == from) {
+            self.config.sources.insert(name.into(), to.into());
+            self.persist()?;
+        }
+        Ok(())
+    }
+    /// Turn an item on or off for one harness.
+    pub fn route(&mut self, item: &Item, p: &str) -> Result<()> {
         ensure!(
             self.roots.contains_key(p) && (!item.prompt || p != "Agents"),
             "Invalid target"
         );
-        let dest = if item.prompt {
-            self.prompt(p)
-        } else {
-            self.skill(p, &item.name)
-        };
-        let source = if item.prompt {
-            item.path.as_path()
-        } else {
-            item.folder()
-        };
-        if dest.is_symlink() && dest.canonicalize().ok().as_deref() == Some(source) {
-            unlink(&dest)
-        } else {
-            link(source, &dest)
+        let dest = self.location(item, p);
+        match self.place(item, p) {
+            Place::Absent => link(item.source(), &dest),
+            Place::Broken => {
+                ensure!(item.path.exists(), "Create the source first");
+                unlink(&dest)?;
+                link(item.source(), &dest)
+            }
+            Place::Linked => self.own(item, p).iter().try_for_each(|l| unlink(l)),
+            Place::Main => {
+                // The files have to live somewhere, so hand them to a linked harness.
+                let mut heirs: Vec<_> = PROVIDERS
+                    .into_iter()
+                    .filter(|q| {
+                        *q != p
+                            && self.place(item, q) == Place::Linked
+                            && self.location(item, q).is_symlink()
+                    })
+                    .collect();
+                heirs.sort_by_key(|q| (*q != self.main(), !self.shown(q)));
+                let heir = heirs.first().with_context(|| {
+                    format!("{p} holds the only copy. Turn on another harness first.")
+                })?;
+                self.relocate(item, heir, false)
+            }
+            Place::Inherited => bail!(
+                "{p} reads this from {}. Turn it off there.",
+                item.routes
+                    .iter()
+                    .find(|r| r.provider == p)
+                    .map(|r| r.path.display().to_string())
+                    .unwrap_or_default()
+            ),
+            Place::Separate => bail!("{p} already has its own copy at {}", dest.display()),
         }
+    }
+    /// Move the real files into another harness's folder and link the old place to it.
+    pub fn set_main(&mut self, item: &Item, p: &str) -> Result<()> {
+        ensure!(
+            self.roots.contains_key(p) && (!item.prompt || p != "Agents"),
+            "Invalid target"
+        );
+        self.relocate(item, p, true)
+    }
+    fn relocate(&mut self, item: &Item, p: &str, keep_link: bool) -> Result<()> {
+        ensure!(item.path.exists(), "Create the source first");
+        let src = item.source().to_owned();
+        let dst = self.location(item, p);
+        match self.place(item, p) {
+            Place::Main => bail!("{p} already holds the main copy"),
+            Place::Separate => bail!("{p} already has its own copy at {}", dst.display()),
+            _ => {}
+        }
+        // A harness folder that is itself a link shares every skill with its target.
+        let parent = dst.parent().context("Missing parent")?;
+        fs::create_dir_all(parent)?;
+        ensure!(
+            parent.canonicalize()?.join(dst.file_name().unwrap()) != src,
+            "{p} shares its whole folder with another harness"
+        );
+        let links: Vec<_> = self.links(item).into_iter().filter(|l| *l != dst).collect();
+        let linked = exists(&dst);
+        if linked {
+            unlink(&dst)?;
+        }
+        if let Err(e) = relocate(&src, &dst) {
+            if linked {
+                link(&src, &dst)?;
+            }
+            return Err(e);
+        }
+        self.retarget(&item.name, &src, &dst.canonicalize()?)?;
+        if keep_link {
+            link(&dst, &src)?;
+        }
+        relink(&dst, &links)
+    }
+    /// Replace whatever sits at `dest` with a link to `keep`. Returns the backup.
+    fn supplant(&self, keep: &Item, dest: &Path, label: &str) -> Result<PathBuf> {
+        ensure!(keep.path.exists(), "Save the source first");
+        ensure!(
+            dest.exists() && !dest.is_symlink() && dest.canonicalize()? != keep.source(),
+            "Destination changed. Reload first."
+        );
+        let backup = self.data.join("backups").join(format!(
+            "{}-{label}-{}",
+            chrono::Utc::now().timestamp_millis(),
+            dest.file_name().unwrap().to_string_lossy()
+        ));
+        relocate(dest, &backup)?;
+        if let Err(e) = link(keep.source(), dest) {
+            relocate(&backup, dest)?;
+            return Err(e);
+        }
+        Ok(backup)
+    }
+    /// Back up one harness's separate copy and link it to `keep`.
+    pub fn replace(&mut self, keep: &Item, p: &str) -> Result<PathBuf> {
+        ensure!(
+            self.roots.contains_key(p) && (!keep.prompt || p != "Agents"),
+            "Invalid target"
+        );
+        let dest = self.location(keep, p);
+        ensure!(
+            self.place(keep, p) == Place::Separate,
+            "{p} has no separate copy"
+        );
+        if let Some(copy) = self
+            .items()?
+            .into_iter()
+            .find(|i| i.prompt == keep.prompt && dest.canonicalize().is_ok_and(|d| d == i.source()))
+        {
+            return self.absorb(keep, &copy);
+        }
+        self.supplant(keep, &dest, p)
+    }
+    fn absorb(&mut self, keep: &Item, copy: &Item) -> Result<PathBuf> {
+        let dest = copy.source().to_owned();
+        ensure!(
+            copy.routes
+                .iter()
+                .any(|r| r.path.canonicalize().is_ok_and(|p| p == dest)),
+            "{} links to a custom file. Replace it by hand.",
+            copy.name
+        );
+        let links = self.links(copy);
+        let label = copy.routes.first().map_or("copy", |r| r.provider.as_str());
+        let backup = self.supplant(keep, &dest, label)?;
+        self.retarget(&copy.name, &dest, keep.source())?;
+        relink(keep.source(), &links)?;
+        Ok(backup)
+    }
+    /// Keep one copy and turn every other one into a link to it. Returns the backups.
+    pub fn merge(&mut self, keep: &Item, items: &[Item]) -> Result<Vec<PathBuf>> {
+        copies(items, keep)
+            .into_iter()
+            .filter(|n| items[*n].path != keep.path)
+            .map(|n| self.absorb(keep, &items[n]))
+            .collect()
+    }
+    /// The copy that should win by default: the one in the main harness.
+    pub fn lead(&self, items: &[Item], item: &Item) -> Option<usize> {
+        let all = copies(items, item);
+        all.iter()
+            .copied()
+            .find(|n| self.place(&items[*n], self.main()) == Place::Main)
+            .or_else(|| all.first().copied())
     }
     pub fn items(&self) -> Result<Vec<Item>> {
         let omp = yaml(&self.roots["OMP"].join("config.yml"));
@@ -488,17 +766,25 @@ impl Library {
         {
             let file = self.prompt(p);
             let path = file.canonicalize().unwrap_or_else(|_| file.clone());
+            let route = Route {
+                provider: p.into(),
+                linked: file.is_symlink(),
+                path: file.clone(),
+                mode: "Global".into(),
+            };
+            if let Some(i) = items.iter_mut().find(|i| i.prompt && i.path == path) {
+                // Harnesses that link to one file share one entry, owner first.
+                let at = if route.linked { i.routes.len() } else { 0 };
+                i.routes.insert(at, route);
+                i.description = "Shared global instructions".into();
+                continue;
+            }
             items.push(Item {
                 name: file.file_name().unwrap().to_string_lossy().into(),
                 path,
                 prompt: true,
                 description: format!("{p} global instructions"),
-                routes: vec![Route {
-                    provider: p.into(),
-                    linked: file.is_symlink(),
-                    path: file,
-                    mode: "Global".into(),
-                }],
+                routes: vec![route],
             });
         }
         Ok(items)
@@ -515,5 +801,104 @@ impl Library {
             }
         }
         bail!("No {name} in {p}")
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    fn setup() -> (tempfile::TempDir, Library) {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::at(&tmp.path().canonicalize().unwrap()).unwrap();
+        (tmp, lib)
+    }
+    fn skill(lib: &Library, p: &str, text: &str) {
+        atomic(&lib.skill(p, "demo").join(SKILL), text.as_bytes()).unwrap();
+    }
+    fn read(lib: &Library, p: &str) -> String {
+        fs::read_to_string(lib.skill(p, "demo").join(SKILL)).unwrap()
+    }
+    #[test]
+    fn merge_keeps_one_and_backs_up_the_rest() {
+        let (_tmp, mut lib) = setup();
+        skill(&lib, "Codex", "codex");
+        skill(&lib, "Claude", "claude");
+        link(&lib.skill("Claude", "demo"), &lib.skill("Pi", "demo")).unwrap();
+        let copy = lib.find("demo", "Claude").unwrap();
+        lib.assign(&copy, "work").unwrap();
+        let items = lib.items().unwrap();
+        let keep = items[lib.lead(&items, &copy).unwrap()].clone();
+        assert_eq!(keep.text().unwrap(), "codex");
+        let backups = lib.merge(&keep, &items).unwrap();
+        assert_eq!(
+            fs::read_to_string(backups[0].join(SKILL)).unwrap(),
+            "claude"
+        );
+        assert_eq!(read(&lib, "Claude"), "codex");
+        // Links to the replaced copy follow the kept one directly.
+        assert_eq!(
+            fs::read_link(lib.skill("Pi", "demo")).unwrap(),
+            lib.skill("Codex", "demo")
+        );
+        let item = lib.find("demo", "Codex").unwrap();
+        assert!(lib.tags(&item).contains("work"));
+        assert_eq!(copies(&lib.items().unwrap(), &item).len(), 1);
+    }
+    #[test]
+    fn main_can_move_and_turn_off() {
+        let (_tmp, mut lib) = setup();
+        skill(&lib, "Codex", "x");
+        let item = lib.find("demo", "Codex").unwrap();
+        assert!(lib.route(&item, "Codex").is_err());
+        assert_eq!(read(&lib, "Codex"), "x");
+        lib.route(&item, "Claude").unwrap();
+        lib.route(&item, "Pi").unwrap();
+        lib.config.ignored.insert("Pi".into());
+        lib.set_main(&item, "Claude").unwrap();
+        let item = lib.find("demo", "Codex").unwrap();
+        assert_eq!(lib.place(&item, "Claude"), Place::Main);
+        assert_eq!(lib.place(&item, "Codex"), Place::Linked);
+        assert_eq!(
+            fs::read_link(lib.skill("Pi", "demo")).unwrap(),
+            lib.skill("Claude", "demo")
+        );
+        lib.route(&item, "Claude").unwrap();
+        let item = lib.find("demo", "Codex").unwrap();
+        assert_eq!(lib.place(&item, "Codex"), Place::Main);
+        assert!(!exists(&lib.skill("Claude", "demo")));
+        assert_eq!(read(&lib, "Pi"), "x");
+    }
+    #[test]
+    fn inherited_and_shared_folders_are_left_alone() {
+        let (_tmp, mut lib) = setup();
+        skill(&lib, "Agents", "x");
+        let item = lib.find("demo", "Agents").unwrap();
+        assert_eq!(lib.place(&item, "Codex"), Place::Inherited);
+        assert!(lib.route(&item, "Codex").is_err());
+        fs::create_dir_all(&lib.roots["Claude"]).unwrap();
+        link(
+            &lib.roots["Agents"].join("skills"),
+            &lib.roots["Claude"].join("skills"),
+        )
+        .unwrap();
+        let item = lib.find("demo", "Agents").unwrap();
+        assert!(lib.route(&item, "Claude").is_err());
+        assert!(lib.set_main(&item, "Claude").is_err());
+        assert_eq!(read(&lib, "Agents"), "x");
+    }
+    #[test]
+    fn linked_prompts_share_one_entry() {
+        let (_tmp, mut lib) = setup();
+        for (p, text) in [("Codex", "a"), ("Claude", "b")] {
+            atomic(&lib.prompt(p), text.as_bytes()).unwrap();
+        }
+        let keep = lib.find("@prompt", "Claude").unwrap();
+        let items = lib.items().unwrap();
+        lib.merge(&keep, &items).unwrap();
+        let item = lib.find("@prompt", "Codex").unwrap();
+        assert_eq!(item.text().unwrap(), "b");
+        assert_eq!(item.routes.len(), 2);
+        assert_eq!(item.routes[0].provider, "Claude");
+        assert_eq!(copies(&lib.items().unwrap(), &item).len(), 1);
     }
 }

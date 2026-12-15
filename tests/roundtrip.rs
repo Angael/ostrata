@@ -187,6 +187,41 @@ fn links_preserve_sources() {
     assert!(f.path(".codex/skills/review/SKILL.md").exists());
 }
 #[test]
+fn merge_replaces_copies_with_links() {
+    let f = Fixture::new();
+    f.write(".codex/skills/review/SKILL.md", "codex");
+    f.write(".claude/skills/review/SKILL.md", "claude");
+    let output = f.call(env!("CARGO_BIN_EXE_ostrata"), &["merge", "review"], 1);
+    assert!(output.contains("-codex") && output.contains("+claude"));
+    assert!(!f.path(".claude/skills/review").is_symlink());
+    f.cli(&["merge", "review", "Claude"]);
+    assert!(f.path(".codex/skills/review").is_symlink());
+    assert_eq!(
+        fs::read_to_string(f.path(".codex/skills/review/SKILL.md")).unwrap(),
+        "claude"
+    );
+    assert_eq!(fs::read_dir(f.path(".ostrata/backups")).unwrap().count(), 1);
+    f.cli(&["move", "review", "Codex"]);
+    assert!(!f.path(".codex/skills/review").is_symlink());
+    assert!(f.path(".claude/skills/review").is_symlink());
+}
+#[test]
+fn main_harness_and_pasted_links() {
+    let f = Fixture::new();
+    f.cli(&["main", "Claude"]);
+    f.cli(&[
+        "configure",
+        "https://github.com/test/demo/tree/main",
+        "--directory",
+        "assets/skills",
+        "--tags",
+        "team",
+    ]);
+    f.cli(&["sync"]);
+    assert!(!f.path(".claude/skills/demo").is_symlink());
+    assert!(f.path(".codex/skills/demo").is_symlink());
+}
+#[test]
 fn reject_links_and_bad_names() {
     let f = Fixture::new();
     f.call(env!("CARGO_BIN_EXE_ostrata"), &["create", "../escape"], 1);

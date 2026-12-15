@@ -71,6 +71,105 @@ pub fn validate(cfg: &Config) -> Result<()> {
     }
     Ok(())
 }
+/// Reduce a pasted GitHub link or clone URL to `owner/repository`.
+pub fn parse_repo(input: &str) -> Result<String> {
+    let mut s = input.trim().trim_matches(|c| c == '<' || c == '>');
+    for prefix in ["git+", "https://", "http://", "ssh://", "git://"] {
+        s = s.strip_prefix(prefix).unwrap_or(s);
+    }
+    s = s.strip_prefix("git@").unwrap_or(s);
+    s = s.strip_prefix("www.").unwrap_or(s);
+    let host = "github.com";
+    if s.get(..host.len())
+        .is_some_and(|h| h.eq_ignore_ascii_case(host))
+        && s[host.len()..].starts_with(['/', ':'])
+    {
+        s = &s[host.len() + 1..];
+    } else {
+        ensure!(
+            !input.contains("://") && !input.contains('@'),
+            "Only github.com links are supported"
+        );
+        ensure!(
+            s.trim_end_matches('/').matches('/').count() == 1,
+            "Enter owner/repository or paste a GitHub link"
+        );
+    }
+    let s = s.split(['?', '#']).next().unwrap_or_default();
+    let mut parts = s.split('/').filter(|p| !p.is_empty());
+    let (Some(owner), Some(repo)) = (parts.next(), parts.next()) else {
+        bail!("Enter owner/repository or paste a GitHub link")
+    };
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    valid(owner)?;
+    valid(repo)?;
+    Ok(format!("{owner}/{repo}"))
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remote {
+    Ready {
+        private: bool,
+        writable: bool,
+    },
+    /// Exists without a commit, so there is no branch to sync with.
+    Empty,
+    /// Does not exist, or this account cannot see it.
+    Missing,
+}
+pub fn lookup(repo: &str) -> Result<Remote> {
+    let api = |path: String, query: &str| {
+        run(Command::new("gh").env("GH_PROMPT_DISABLED", "1").args([
+            "api",
+            "--hostname",
+            "github.com",
+            &path,
+            "--jq",
+            query,
+        ]))
+    };
+    let found = match api(
+        format!("repos/{repo}"),
+        r#""\(.private) \(.permissions.push)""#,
+    ) {
+        Ok(found) => found,
+        Err(e) if e.to_string().contains("HTTP 404") => return Ok(Remote::Missing),
+        Err(e) => return Err(e),
+    };
+    match api(format!("repos/{repo}/commits?per_page=1"), "length") {
+        Err(e) if e.to_string().contains("HTTP 409") => return Ok(Remote::Empty),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    Ok(Remote::Ready {
+        private: found.starts_with("true"),
+        writable: found.ends_with("true"),
+    })
+}
+/// Create a missing repository, or give an empty one its first commit.
+pub fn prepare(repo: &str) -> Result<()> {
+    auth()?;
+    match lookup(repo)? {
+        Remote::Ready { .. } => {}
+        Remote::Missing => {
+            run(Command::new("gh")
+                .env("GH_PROMPT_DISABLED", "1")
+                .args(["repo", "create", repo, "--private", "--add-readme"])
+                .args(["--description", "Agent skills synced with Ostrata"]))
+            .with_context(|| format!("Could not create {repo}"))?;
+        }
+        Remote::Empty => {
+            run(Command::new("gh")
+                .env("GH_PROMPT_DISABLED", "1")
+                .args(["api", "--hostname", "github.com", "-X", "PUT"])
+                .arg(format!("repos/{repo}/contents/README.md"))
+                // "# Agent skills"
+                .args(["-f", "message=Initial commit"])
+                .args(["-f", "content=IyBBZ2VudCBza2lsbHMK"]))
+            .with_context(|| format!("Could not initialize {repo}"))?;
+        }
+    }
+    Ok(())
+}
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub struct Report {
     pub time: String,
@@ -190,7 +289,7 @@ fn replace(src: &Path, dst: &Path, tree: &Tree, old: &Tree, local: bool) -> Resu
     }
     Ok(())
 }
-fn diff(a: &Path, b: &Path, l: &Tree, r: &Tree) -> String {
+fn diff(a: &Path, b: &Path, l: &Tree, r: &Tree, names: [&str; 2]) -> String {
     let mut out = String::new();
     for n in l
         .files
@@ -205,7 +304,7 @@ fn diff(a: &Path, b: &Path, l: &Tree, r: &Tree) -> String {
         let right = fs::read_to_string(file(b, n)).unwrap_or_default();
         let text = similar::TextDiff::from_lines(&left, &right)
             .unified_diff()
-            .header(&format!("local/{n}"), &format!("github/{n}"))
+            .header(&format!("{}/{n}", names[0]), &format!("{}/{n}", names[1]))
             .to_string();
         if text.is_empty() {
             out.push_str(&format!("{n} differs (binary or empty)\n"))
@@ -214,6 +313,32 @@ fn diff(a: &Path, b: &Path, l: &Tree, r: &Tree) -> String {
         }
     }
     out
+}
+/// Whether two skill folders or prompt files have the same contents.
+pub fn identical(a: &Path, b: &Path) -> bool {
+    if a.is_dir() && b.is_dir() {
+        matches!((Tree::read(a, true), Tree::read(b, true)), (Ok(a), Ok(b)) if a.files == b.files)
+    } else {
+        matches!((fs::read(a), fs::read(b)), (Ok(a), Ok(b)) if a == b)
+    }
+}
+/// Readable differences between two copies.
+pub fn compare(a: &Path, b: &Path) -> Result<String> {
+    if a.is_dir() && b.is_dir() {
+        return Ok(diff(
+            a,
+            b,
+            &Tree::read(a, true)?,
+            &Tree::read(b, true)?,
+            ["shown", "other"],
+        ));
+    }
+    Ok(
+        similar::TextDiff::from_lines(&fs::read_to_string(a)?, &fs::read_to_string(b)?)
+            .unified_diff()
+            .header("shown", "other")
+            .to_string(),
+    )
 }
 fn checked(root: &Path, part: &str) -> Result<PathBuf> {
     let mut p = root.to_owned();
@@ -387,7 +512,7 @@ fn exchange(
     let mut uploads = vec![];
     let mut links = vec![];
     for (name, tags) in targets {
-        let fallback = lib.skill("Codex", &name);
+        let fallback = lib.skill(lib.main(), &name);
         let dst = cfg.sources.get(&name).cloned().unwrap_or(fallback);
         let local = Tree::read(&dst, true)?;
         let mut remote = vec![];
@@ -464,7 +589,7 @@ fn exchange(
                             report.issues.push(format!("Conflict: {name}"));
                             report.conflicts.push(Conflict {
                                 name: name.clone(),
-                                diff: diff(&dst, path, &local, r),
+                                diff: diff(&dst, path, &local, r, ["local", "github"]),
                                 key: token,
                             });
                             continue;
@@ -502,8 +627,9 @@ fn exchange(
                 base.insert(key.clone(), final_tree.id());
             }
             cfg.sources.insert(name.clone(), dst.clone());
-            let dest = lib.skill("Claude", &name);
-            if cfg.links && lib.shown("Claude") && !exists(&dest) && dest != dst {
+            let peer = lib.peer();
+            let dest = lib.skill(peer, &name);
+            if cfg.links && lib.shown(peer) && !exists(&dest) && dest != dst {
                 links.push((name.clone(), dst, dest));
             }
         }
@@ -553,4 +679,35 @@ fn exchange(
         write_json(&baseline, &base)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn github_links_become_repositories() {
+        for s in [
+            "me/skills",
+            " me/skills/ ",
+            "https://github.com/me/skills",
+            "http://www.github.com/me/skills.git",
+            "github.com/me/skills/tree/main/a?tab=readme#top",
+            "git@github.com:me/skills.git",
+            "ssh://git@github.com/me/skills.git",
+            "https://GitHub.com/me/skills/",
+        ] {
+            assert_eq!(parse_repo(s).unwrap(), "me/skills", "{s}");
+        }
+        for s in [
+            "",
+            "me",
+            "me/",
+            "a/b/c",
+            "https://github.com/me",
+            "https://gitlab.com/me/skills",
+            "https://github.com.evil.org/me/skills",
+        ] {
+            assert!(parse_repo(s).is_err(), "{s}");
+        }
+    }
 }

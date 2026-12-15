@@ -22,14 +22,16 @@ Run `ostrata ui` to open the desktop app.
 
 - **Skills** lets you search, enable or disable skills and see which agents use them.
 - **Prompts** lets you edit each agent’s global instructions.
-- **Link to** shares a skill or prompt across agents. Edits apply everywhere it’s linked. Unlinking keeps the original.
+- Click an agent’s chip to turn a skill on or off there. One agent holds the real files and the others link to them, so you edit in one place.
+- **Keep this one** merges separate copies into a single main copy with links. Replaced copies are saved in `~/.ostrata/backups`.
+- **Main harness** in Settings picks where real files go. The default is Codex.
 
-For terminal use, try `ostrata list`, `ostrata edit review` or `ostrata --help`.
+For terminal use, try `ostrata list`, `ostrata edit review`, `ostrata merge review` or `ostrata --help`.
 
 ## Sync across computers
 
 1. Install Git and the GitHub CLI, configure your Git author and run `gh auth login`.
-2. In **Settings**, choose a trusted GitHub repository with at least one commit. Select the tags this computer should sync.
+2. In **Settings**, type a GitHub repository or paste its link. Ostrata checks that it exists and can create a private one for you. Select the tags this computer should sync.
 3. Assign tags to skills, preview changes and select **Sync now**. Enable scheduled sync if you want it to run automatically.
 
 Sync writes entire skill folders to the repository’s default branch. Everyone with repository access can read every tag. Global prompts stay local. Background sync skips conflicts so you can review them.
