@@ -33,7 +33,8 @@ For terminal use, try `ostrata list`, `ostrata edit review`, `ostrata merge revi
 
 1. Install Git and the GitHub CLI, configure your Git author and run `gh auth login`.
 2. In **Settings**, type a GitHub repository or paste its link. Ostrata checks that it exists and can create a private one for you. Skills go into its `skills` folder unless you choose another. Select the tags this computer should sync.
-3. Assign tags to skills, preview changes and select **Sync now**. Enable scheduled sync if you want it to run automatically.
+3. Save the repository to discover its tags. Choose tags and agents to auto-link, review the preview and select **Connect**. For a new empty repository, tag local skills and select **Sync now**.
+4. Matching skills are reused. If versions differ on first sync, review each change or choose **Prefer GitHub** or **Prefer local** for all listed conflicts. Ostrata saves replaced local folders in `~/.ostrata/backups`. Enable scheduled sync for future changes.
 
 Sync writes to the repository’s default branch. Each skill is stored once as `skills/<name>`, and `skills/ostrata.json` lists its tags. Removing a skill’s last tag takes it off GitHub and leaves local files alone. Other computers keep their local copy, also after a rename. Everyone with repository access can read every tag. Global prompts stay local. Background sync skips conflicts so you can review them.
 

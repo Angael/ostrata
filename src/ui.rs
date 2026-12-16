@@ -162,10 +162,10 @@ enum Do {
     AddTag,
     Provider(String),
     SyncTag(String),
-    Links,
+    Links(String),
     Configure,
     Timer(bool),
-    Sync(bool, Option<(String, bool)>),
+    Sync(bool, Option<(Names, bool)>),
     Save,
     Reload,
     Discard,
@@ -603,7 +603,7 @@ impl Workspace {
                 | Do::Tag(_)
                 | Do::AddTag
                 | Do::SyncTag(_)
-                | Do::Links
+                | Do::Links(_)
                 | Do::Primary(_)
                 | Do::Configure
                 | Do::Compare(_)
@@ -857,9 +857,16 @@ impl Workspace {
                     selected.insert(t);
                 }
                 self.persist()?;
+                if !self.lib.config.repo.is_empty() {
+                    self.job(None, true, None, w, cx);
+                }
             }
-            Do::Links => {
-                self.lib.config.links = !self.lib.config.links;
+            Do::Links(provider) => {
+                let mut targets = self.lib.link_targets();
+                if !targets.remove(&provider) {
+                    targets.insert(provider);
+                }
+                self.lib.config.link_targets = Some(targets);
                 self.persist()?;
             }
             Do::Configure => {
@@ -875,6 +882,7 @@ impl Workspace {
                 } else {
                     self.configure(cx)?;
                     self.saved_notice();
+                    self.job(None, true, None, w, cx);
                 }
             }
             Do::Timer(enable) => {
@@ -960,7 +968,7 @@ impl Workspace {
         &mut self,
         timer: Option<Option<u32>>,
         preview: bool,
-        choice: Option<(String, bool)>,
+        choice: Option<(Names, bool)>,
         w: &mut Window,
         cx: &mut Cx,
     ) {
@@ -1946,24 +1954,26 @@ impl Workspace {
         let status = row()
             .child(dot(color))
             .child(hint(status).flex_1().min_w_0());
+        let targets = self.lib.link_targets();
+        let mut link_buttons = row().flex_wrap().child(hint("Auto-link to"));
+        for provider in PROVIDERS.into_iter().filter(|p| self.lib.shown(p)) {
+            let enabled = targets.contains(provider);
+            link_buttons = link_buttons.child(
+                button(
+                    format!("links-{provider}"),
+                    provider,
+                    if enabled { "check" } else { "plus" },
+                    Do::Links(provider.into()),
+                    cx,
+                )
+                .text_color(rgb(if enabled { MINT } else { DIM }))
+                .tooltip(tip(
+                    "Create missing links during sync. Existing folders and links stay in place.",
+                )),
+            );
+        }
         let commands = row()
             .flex_wrap()
-            .when(self.lib.shown(self.lib.peer()), |d| {
-                d.child(
-                    button(
-                        "links",
-                        format!("Link synced skills to {}", self.lib.peer()),
-                        if cfg.links { "check" } else { "plus" },
-                        Do::Links,
-                        cx,
-                    )
-                    .tooltip(tip(format!(
-                        "After a sync, also turn synced skills on in {}",
-                        self.lib.peer()
-                    )))
-                    .text_color(rgb(if cfg.links { MINT } else { DIM })),
-                )
-            })
             .child(spacer())
             .child(
                 button("preview", "Preview", "search", Do::Sync(true, None), cx).tooltip(tip(
@@ -1971,8 +1981,17 @@ impl Workspace {
                 )),
             )
             .child(
-                primary("run", "Sync now", Do::Sync(false, None), cx)
-                    .tooltip(tip("Send and receive changes for the selected tags")),
+                primary(
+                    "run",
+                    if self.report.onboarding.is_some() {
+                        "Connect"
+                    } else {
+                        "Sync now"
+                    },
+                    Do::Sync(false, None),
+                    cx,
+                )
+                .tooltip(tip("Send and receive changes for the selected tags")),
             );
         let add_tag = row()
             .child(div().w(px(240.)).child(Input::new(&self.tag)))
@@ -2013,11 +2032,23 @@ impl Workspace {
             .child(row().child(div().text_size(px(25.)).font_weight(FontWeight::SEMIBOLD).child("Settings")).child(spacer()).child(button("done","Done","check",Do::Settings,cx)))
             .child(block().child(head("Visible harnesses")).child(hint("Choose which harnesses appear in the library.")).child(providers))
             .child(block().child(head("Main harness")).child(hint("Real files live here and other harnesses link to them. Applies to new, downloaded and merged skills. To move an existing one, open it and use Manage.")).child(mains))
-            .child(block().child(head("GitHub repository")).child(repository).child(layout).child(status).child(commands))
+            .child(block().child(head("GitHub repository")).child(repository).child(layout).child(status).child(link_buttons).child(commands))
             .child(block().child(head("Tags to sync")).child(hint("Skills with a checked tag sync with this computer. Preview finds tags already in your repository.")).child(tags).child(add_tag))
             .child(block().child(timer).child(hint("Runs while Ostrata is closed. Notifications appear only when files or links change.")).child(frequency))
             .when(!self.report.time.is_empty(),|d|d.child(block().child(head(&format!("Sync report   ·   {}",self.report.time))).child(hint(self.report.summary()))));
-        for c in &self.report.conflicts {
+        if !changed && !self.report.conflicts.is_empty() {
+            let keys: Names = self
+                .report
+                .conflicts
+                .iter()
+                .map(|c| c.key.clone())
+                .collect();
+            page = page.child(block().child(head("Review differences"))
+                .child(hint("Choose a version for each skill below, or sync all listed conflicts at once. Replaced local folders are saved in ~/.ostrata/backups."))
+                .child(row().child(button("all-remote","Prefer GitHub","",Do::Sync(false,Some((keys.clone(),false))),cx).bg(rgb(RAISED)))
+                .child(button("all-local","Prefer local","",Do::Sync(false,Some((keys,true))),cx).bg(rgb(RAISED)))));
+        }
+        for c in self.report.conflicts.iter().filter(|_| !changed) {
             page = page.child(
                 block()
                     .child(head(&c.name))
@@ -2029,7 +2060,7 @@ impl Workspace {
                                     format!("local-{}", c.name),
                                     "Keep local",
                                     "",
-                                    Do::Sync(false, Some((c.key.clone(), true))),
+                                    Do::Sync(false, Some((Names::from([c.key.clone()]), true))),
                                     cx,
                                 )
                                 .tooltip(tip("Overwrite the GitHub version with this computer's"))
@@ -2040,7 +2071,7 @@ impl Workspace {
                                     format!("remote-{}", c.name),
                                     "Keep GitHub",
                                     "",
-                                    Do::Sync(false, Some((c.key.clone(), false))),
+                                    Do::Sync(false, Some((Names::from([c.key.clone()]), false))),
                                     cx,
                                 )
                                 .tooltip(tip("Overwrite this computer's version with GitHub's"))

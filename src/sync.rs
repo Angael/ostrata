@@ -8,7 +8,6 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Command,
-    time::UNIX_EPOCH,
 };
 use walkdir::WalkDir;
 
@@ -185,6 +184,8 @@ pub struct Report {
     pub issues: Vec<String>,
     #[serde(skip)]
     pub conflicts: Vec<Conflict>,
+    #[serde(skip)]
+    pub onboarding: Option<String>,
 }
 #[derive(Clone)]
 pub struct Conflict {
@@ -195,6 +196,9 @@ pub struct Conflict {
 impl Report {
     pub fn summary(&self) -> String {
         let mut lines = self.actions.clone();
+        if let Some(info) = &self.onboarding {
+            lines.insert(0, info.clone());
+        }
         lines.extend(self.issues.clone());
         if lines.is_empty() {
             "Up to date".into()
@@ -206,7 +210,6 @@ impl Report {
 #[derive(Default, Clone, PartialEq, Eq)]
 struct Tree {
     files: BTreeMap<String, String>,
-    stamp: u64,
 }
 impl Tree {
     fn id(&self) -> String {
@@ -241,13 +244,6 @@ impl Tree {
             ensure!(
                 tree.files.insert(key, hash(fs::read(e.path())?)).is_none(),
                 "Duplicate skill file"
-            );
-            tree.stamp = tree.stamp.max(
-                e.metadata()?
-                    .modified()?
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
             );
         }
         ensure!(
@@ -425,7 +421,7 @@ fn checkout(lib: &Library, url: &str, tmp: &Path) -> Result<String> {
 pub fn sync(
     lib: &mut Library,
     preview: bool,
-    choice: Option<(String, bool)>,
+    choice: Option<(Names, bool)>,
     background: bool,
 ) -> Result<Report> {
     let _lock = lib.lock()?;
@@ -512,7 +508,7 @@ fn exchange(
     lib: &mut Library,
     url: &str,
     preview: bool,
-    choice: Option<(String, bool)>,
+    choice: Option<(Names, bool)>,
     report: &mut Report,
 ) -> Result<()> {
     let work = tempfile::tempdir()?;
@@ -542,6 +538,18 @@ fn exchange(
     let mut pulls = vec![];
     let mut uploads = vec![];
     let mut links = vec![];
+    let targets = lib.link_targets();
+    let first = base.values().all(|entry| entry.id.is_empty());
+    let mut existing = BTreeMap::<String, Vec<PathBuf>>::new();
+    if first || names.iter().any(|name| !cfg.sources.contains_key(name)) {
+        for item in lib.items()?.into_iter().filter(|i| !i.prompt) {
+            existing
+                .entry(item.name.clone())
+                .or_default()
+                .push(item.folder().into());
+        }
+    }
+    let mut identical = 0;
     for name in names {
         valid(&name)?;
         let listed = published.skills.get(&name);
@@ -588,30 +596,55 @@ fn exchange(
         // Skills without a selected tag never leave or reach this computer.
         if !tags.is_disjoint(&cfg.selected) {
             let fallback = lib.skill(lib.main(), &name);
-            let dst = cfg.sources.get(&name).cloned().unwrap_or(fallback);
+            let dst = if let Some(source) = cfg.sources.get(&name) {
+                source.clone()
+            } else {
+                match existing.get(&name).map(Vec::as_slice).unwrap_or_default() {
+                    [] => fallback,
+                    [path]
+                        if PROVIDERS.iter().any(|p| {
+                            let candidate = lib.skill(p, &name);
+                            !candidate.is_symlink()
+                                && candidate.canonicalize().is_ok_and(|real| real == *path)
+                        }) =>
+                    {
+                        path.clone()
+                    }
+                    _ => {
+                        report.issues.push(format!(
+                            "{name}: merge separate copies or tag the intended local folder first"
+                        ));
+                        continue;
+                    }
+                }
+            };
             let local = Tree::read(&dst, true)?;
             let remote = Tree::read(&path, false)?;
             if local.files.is_empty() && remote.files.is_empty() {
                 continue;
             }
+            if local.files == remote.files {
+                identical += 1;
+            }
             let mut pull = false;
             if local.files.is_empty() {
                 pull = true
             } else if !remote.files.is_empty() && local.files != remote.files {
-                let conflict;
-                if !last.id.is_empty() {
-                    pull = last.id == local.id();
-                    conflict = !pull && last.id != remote.id();
-                } else {
-                    let stamp = git(tmp, &["log", "-1", "--format=%ct", "--", &rel])?
-                        .parse::<u64>()
-                        .unwrap_or(0);
-                    conflict = stamp == 0 || local.stamp == stamp;
-                    pull = stamp > local.stamp;
-                }
+                pull = last.id == local.id();
+                let conflict = !pull && last.id != remote.id();
                 if conflict {
-                    let token = hash(format!("{url}/{name}/{}/{}", local.id(), remote.id()));
-                    if let Some((_, keep_local)) = choice.as_ref().filter(|(k, _)| *k == token) {
+                    let token = hash(serde_json::to_vec(&(
+                        url,
+                        &branch,
+                        &cfg.directory,
+                        &name,
+                        &dst,
+                        local.id(),
+                        remote.id(),
+                    ))?);
+                    if let Some((_, keep_local)) =
+                        choice.as_ref().filter(|(k, _)| k.contains(&token))
+                    {
                         pull = !*keep_local;
                     } else {
                         report.issues.push(format!("Conflict: {name}"));
@@ -651,10 +684,14 @@ fn exchange(
                 }
             }
             cfg.sources.insert(name.clone(), dst.clone());
-            let peer = lib.peer();
-            let dest = lib.skill(peer, &name);
-            if cfg.links && lib.shown(peer) && !exists(&dest) && dest != dst {
-                links.push((name.clone(), dst, dest));
+            for provider in PROVIDERS {
+                if !lib.shown(provider) || !targets.contains(provider) {
+                    continue;
+                }
+                let dest = lib.skill(provider, &name);
+                if !exists(&dest) && dest != dst {
+                    links.push((format!("{name} → {provider}"), dst.clone(), dest));
+                }
             }
         }
         if listed.is_none() && agreed.is_none() {
@@ -679,6 +716,18 @@ fn exchange(
                 },
             );
         }
+    }
+    if preview && first && !published.skills.is_empty() {
+        let local_only = existing
+            .keys()
+            .filter(|n| !published.skills.contains_key(*n) && !cfg.assigned.contains_key(*n))
+            .count();
+        report.onboarding = Some(format!(
+            "{} on GitHub · {identical} identical · {} downloads · {} conflicts · {local_only} local only",
+            published.skills.len(),
+            pulls.len(),
+            report.conflicts.len()
+        ));
     }
     if cfg.selected.is_empty() {
         report
@@ -705,6 +754,25 @@ fn exchange(
     }
     for p in pulls {
         if !preview {
+            if !p.old.files.is_empty() {
+                let backups = lib.data.join("backups");
+                fs::create_dir_all(&backups)?;
+                let backup = tempfile::Builder::new()
+                    .prefix("sync-")
+                    .tempdir_in(backups)?;
+                let folder = backup.path().join(&p.name);
+                for name in p.old.files.keys() {
+                    let source = file(&p.dst, name);
+                    let dest = folder.join(source.strip_prefix(&p.dst)?);
+                    fs::create_dir_all(dest.parent().unwrap())?;
+                    fs::copy(source, dest)?;
+                }
+                ensure!(
+                    Tree::read(&folder, true)? == p.old,
+                    "Backup verification failed"
+                );
+                let _ = backup.keep();
+            }
             replace(&p.src, &p.dst, &p.new, &p.old, true)?;
         }
         report.actions.push(format!("↓ {}", p.name));

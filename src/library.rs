@@ -26,6 +26,7 @@ pub struct Config {
     /// Harness whose folder holds the real files. The others link to it.
     pub primary: String,
     pub links: bool,
+    pub link_targets: Option<Names>,
     pub interval: u32,
     pub scheduled: bool,
 }
@@ -42,6 +43,7 @@ impl Default for Config {
             sources: Default::default(),
             primary: "Codex".into(),
             links: true,
+            link_targets: None,
             interval: 720,
             scheduled: false,
         }
@@ -421,6 +423,15 @@ impl Library {
             .find(|p| *p == preferred && self.shown(p))
             .or_else(|| PROVIDERS.into_iter().find(|p| self.shown(p)))
             .unwrap_or("Codex")
+    }
+    pub fn link_targets(&self) -> Names {
+        self.config.link_targets.clone().unwrap_or_else(|| {
+            if self.config.links {
+                Names::from([self.peer().into()])
+            } else {
+                Names::new()
+            }
+        })
     }
     /// Harness that synced skills are also linked into.
     pub fn peer(&self) -> &'static str {

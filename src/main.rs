@@ -305,8 +305,12 @@ fn main() -> Result<()> {
                     let mut line = String::new();
                     std::io::stdin().read_line(&mut line)?;
                     if matches!(line.trim(), "l" | "g") {
-                        report =
-                            sync::sync(&mut lib, false, Some((c.key, line.trim() == "l")), false)?;
+                        report = sync::sync(
+                            &mut lib,
+                            false,
+                            Some((Names::from([c.key]), line.trim() == "l")),
+                            false,
+                        )?;
                     }
                 }
             }

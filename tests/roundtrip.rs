@@ -349,3 +349,63 @@ fn timer_defaults_to_twice_daily() {
     f.cli(&["schedule", "off"]);
     assert!(!timer.exists());
 }
+
+#[test]
+fn first_sync_never_uses_file_dates() {
+    let f = Fixture::new();
+    f.write(DEMO, "different");
+    fs::File::open(f.path(DEMO))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    for flag in ["--dry-run", "--background"] {
+        assert!(
+            f.call(env!("CARGO_BIN_EXE_ostrata"), &["sync", flag], 2)
+                .contains("Conflict: demo")
+        );
+        assert_eq!(fs::read_to_string(f.path(DEMO)).unwrap(), "different");
+        assert_eq!(f.remote("demo/SKILL.md"), "original");
+    }
+}
+#[test]
+fn onboard_existing_skill_and_back_up_before_pull() {
+    let f = Fixture::new();
+    let path = ".claude/skills/demo/SKILL.md";
+    f.write(path, "original");
+    f.write(".codex/skills/mine/SKILL.md", "local");
+    let preview = f.cli(&["sync", "--dry-run"]);
+    assert!(
+        preview.contains("1 identical") && preview.contains("1 local only"),
+        "{preview}"
+    );
+    f.cli(&["sync"]);
+    assert!(!f.path(DEMO).exists());
+    f.publish();
+    f.cli(&["sync"]);
+    assert_eq!(fs::read_to_string(f.path(path)).unwrap(), "remote edit");
+    let backup = fs::read_dir(f.path(".ostrata/backups"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        fs::read_to_string(backup.join("demo/SKILL.md")).unwrap(),
+        "original"
+    );
+    assert!(!f.tree().contains("mine"));
+}
+
+#[test]
+fn sync_links_only_selected_agents() {
+    let f = Fixture::new();
+    let path = f.path(".ostrata/config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["link_targets"] = serde_json::json!(["Pi", "Claude"]);
+    fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+    f.cli(&["sync"]);
+    for folder in [".pi/agent/skills/demo", ".claude/skills/demo"] {
+        assert!(f.path(folder).is_symlink());
+    }
+    assert!(!f.path(".agents/skills/demo").exists());
+}
