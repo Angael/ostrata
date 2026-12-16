@@ -20,21 +20,22 @@ Use `./install.sh --cli` for a terminal-only install. On Windows, run `cargo ins
 
 Run `ostrata ui` to open the desktop app.
 
-- **Skills** lets you search, enable or disable skills and see which agents use them.
+- **Skills** lets you search, enable or disable skills and spot the ones an agent is missing.
+- Click a skill’s title to rename it. Its folder, links and tags follow.
 - **Prompts** lets you edit each agent’s global instructions.
 - Click an agent’s chip to turn a skill on or off there. One agent holds the real files and the others link to them, so you edit in one place.
 - **Keep this one** merges separate copies into a single main copy with links. Replaced copies are saved in `~/.ostrata/backups`.
 - **Main harness** in Settings picks where real files go. The default is Codex.
 
-For terminal use, try `ostrata list`, `ostrata edit review`, `ostrata merge review` or `ostrata --help`.
+For terminal use, try `ostrata list`, `ostrata edit review`, `ostrata merge review`, `ostrata rename review code-review` or `ostrata --help`.
 
 ## Sync across computers
 
 1. Install Git and the GitHub CLI, configure your Git author and run `gh auth login`.
-2. In **Settings**, type a GitHub repository or paste its link. Ostrata checks that it exists and can create a private one for you. Select the tags this computer should sync.
+2. In **Settings**, type a GitHub repository or paste its link. Ostrata checks that it exists and can create a private one for you. Skills go into its `skills` folder unless you choose another. Select the tags this computer should sync.
 3. Assign tags to skills, preview changes and select **Sync now**. Enable scheduled sync if you want it to run automatically.
 
-Sync writes entire skill folders to the repository’s default branch. Everyone with repository access can read every tag. Global prompts stay local. Background sync skips conflicts so you can review them.
+Sync writes to the repository’s default branch. Each skill is stored once as `skills/<name>`, and `skills/ostrata.json` lists its tags. Removing a skill’s last tag takes it off GitHub and leaves local files alone. Other computers keep their local copy, also after a rename. Everyone with repository access can read every tag. Global prompts stay local. Background sync skips conflicts so you can review them.
 
 ## Updates
 

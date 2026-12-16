@@ -105,6 +105,14 @@ pub fn parse_repo(input: &str) -> Result<String> {
     valid(repo)?;
     Ok(format!("{owner}/{repo}"))
 }
+/// Folder inside the repository. Blank means the default and `/` means the top level.
+pub fn parse_directory(input: &str) -> String {
+    match input.trim() {
+        "" => "skills".into(),
+        "." => String::new(),
+        s => s.trim_matches('/').into(),
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Remote {
     Ready {
@@ -447,7 +455,52 @@ pub fn sync(
     result?;
     Ok(report)
 }
-type Index = BTreeMap<String, String>;
+/// Lists every synced skill next to the skill folders in the repository.
+pub const MANIFEST: &str = "ostrata.json";
+const VERSION: u32 = 1;
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Manifest {
+    version: u32,
+    #[serde(default)]
+    skills: BTreeMap<String, Entry>,
+}
+impl Default for Manifest {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            skills: BTreeMap::new(),
+        }
+    }
+}
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Entry {
+    tags: Names,
+}
+impl Manifest {
+    fn read(path: &Path) -> Result<Self> {
+        ensure!(!path.is_symlink(), "Refusing symlink {}", path.display());
+        let found: Self = json(path)?;
+        ensure!(
+            found.version == VERSION,
+            "{MANIFEST} uses format {}. Update Ostrata to sync this repository.",
+            found.version
+        );
+        for (name, entry) in &found.skills {
+            valid(name)?;
+            entry.tags.iter().try_for_each(|t| valid(t))?;
+        }
+        Ok(found)
+    }
+}
+/// What this computer and the repository last agreed on for one skill.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Base {
+    /// Contents at the last sync. Empty if the skill was never synced here.
+    id: String,
+    tags: Names,
+}
 struct Pull {
     src: PathBuf,
     dst: PathBuf,
@@ -467,164 +520,135 @@ fn exchange(
     let branch = checkout(lib, url, tmp)?;
     let root = checked(tmp, &lib.config.directory)?;
     let baseline = lib.data.join(format!(
-        "base-{}.json",
+        "sync-{}.json",
         hash(format!("{url}/{branch}/{}", lib.config.directory))
     ));
-    let mut base: Index = json(&baseline)?;
+    let mut base: BTreeMap<String, Base> = json(&baseline)?;
     let mut cfg = lib.config.clone();
-    let mut targets: BTreeMap<String, Names> = BTreeMap::new();
-    if root.is_dir() {
-        for dir in fs::read_dir(&root)?.flatten() {
-            let t = dir.file_name().to_string_lossy().to_string();
-            if valid(&t).is_err() || !dir.file_type()?.is_dir() {
-                continue;
-            }
-            for e in fs::read_dir(dir.path())?.flatten() {
-                if !e.file_type()?.is_dir() || !e.path().join(SKILL).is_file() {
-                    continue;
-                }
-                cfg.tags.insert(t.clone());
-                if !cfg.selected.contains(&t) {
-                    continue;
-                }
-                let name = e.file_name().to_string_lossy().to_string();
-                valid(&name)?;
-                let key = format!("{t}/{name}");
-                // Only an explicit untag action may remove a remote directory.
-                if !cfg.removed.contains(&key) {
-                    cfg.assigned
-                        .entry(name.clone())
-                        .or_default()
-                        .insert(t.clone());
-                }
-                targets.entry(name).or_default().insert(t.clone());
-            }
-        }
-    }
-    // A selected tag is a full replica. Unselected tags are never staged.
-    for (name, tags) in &cfg.assigned {
-        valid(name)?;
-        for t in tags.intersection(&cfg.selected) {
-            targets.entry(name.clone()).or_default().insert(t.clone());
-        }
-    }
+    let mut manifest = Manifest::read(&root.join(MANIFEST))?;
+    let published = manifest.clone();
+    let removals: Vec<(String, String)> = cfg
+        .removed
+        .iter()
+        .filter_map(|k| k.split_once('/'))
+        .map(|(t, n)| (n.to_owned(), t.to_owned()))
+        .collect();
+    let mut names: Names = published.skills.keys().cloned().collect();
+    names.extend(cfg.assigned.keys().cloned());
+    names.extend(removals.iter().map(|(n, _)| n.clone()));
+    cfg.tags
+        .extend(published.skills.values().flat_map(|e| e.tags.clone()));
+
     let mut pulls = vec![];
     let mut uploads = vec![];
     let mut links = vec![];
-    for (name, tags) in targets {
-        let fallback = lib.skill(lib.main(), &name);
-        let dst = cfg.sources.get(&name).cloned().unwrap_or(fallback);
-        let local = Tree::read(&dst, true)?;
-        let mut remote = vec![];
-        let mut removed = vec![];
-        for t in tags {
-            let key = format!("{t}/{name}");
-            let src = checked(&root, &key)?;
-            let r = Tree::read(&src, false)?;
-            if cfg.removed.contains(&key) {
-                if base.get(&key) == Some(&r.id()) {
-                    removed.push((key, src));
-                } else {
-                    report
-                        .issues
-                        .push(format!("{key} changed before untagging. Review it first."));
-                }
-                continue;
-            }
-            remote.push((key, src, r));
+    for name in names {
+        valid(&name)?;
+        let listed = published.skills.get(&name);
+        let theirs = listed.map(|e| e.tags.clone()).unwrap_or_default();
+        let last = base.get(&name).cloned().unwrap_or_default();
+        // A tag that disappeared from GitHub was removed on another computer.
+        let mut tags: Names = cfg
+            .assigned
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .filter(|t| theirs.contains(*t) || !last.tags.contains(*t))
+            .chain(&theirs)
+            .cloned()
+            .collect();
+        // Only an explicit untag on this computer removes a tag from GitHub.
+        for (_, t) in removals.iter().filter(|(n, _)| *n == name) {
+            tags.remove(t);
+            cfg.removed.remove(&format!("{t}/{name}"));
         }
-        if !remote.is_empty() {
-            // At most one distinct changed remote version can win without a choice.
-            let changed: Vec<_> = remote
-                .iter()
-                .filter(|(k, _, r)| !r.files.is_empty() && base.get(k) != Some(&r.id()))
-                .collect();
-            if changed
-                .iter()
-                .any(|(_, _, r)| r.files != changed[0].2.files)
-            {
+        let path = checked(&root, &name)?;
+        let rel = path.strip_prefix(tmp)?.to_str().unwrap().to_owned();
+        if tags.is_empty() && !theirs.is_empty() {
+            let remote = Tree::read(&path, false)?;
+            if remote.files.is_empty() || remote.id() == last.id {
+                if !remote.files.is_empty() {
+                    git(tmp, &["rm", "-qr", "--", &rel])?;
+                }
+                manifest.skills.remove(&name);
+                uploads.push(format!("Removed {name} from GitHub"));
+            } else {
                 report.issues.push(format!(
-                    "Divergent tag copies of {name}. Reconcile them in GitHub."
+                    "{name} changed on GitHub since the last sync, so its tags were kept. Review it, then untag again."
                 ));
+                tags = theirs.clone();
+            }
+        }
+        if tags.is_empty() {
+            cfg.assigned.remove(&name);
+            base.remove(&name);
+            continue;
+        }
+        let mut agreed = None;
+        // Skills without a selected tag never leave or reach this computer.
+        if !tags.is_disjoint(&cfg.selected) {
+            let fallback = lib.skill(lib.main(), &name);
+            let dst = cfg.sources.get(&name).cloned().unwrap_or(fallback);
+            let local = Tree::read(&dst, true)?;
+            let remote = Tree::read(&path, false)?;
+            if local.files.is_empty() && remote.files.is_empty() {
                 continue;
             }
-            let candidate = changed
-                .first()
-                .copied()
-                .or_else(|| remote.iter().find(|(_, _, r)| !r.files.is_empty()));
             let mut pull = false;
-            if let Some((key, path, r)) = candidate {
-                if local.files.is_empty() {
-                    pull = true
-                } else if local.files != r.files {
-                    let mut conflict = false;
-                    if let Some(old) = base.get(key) {
-                        pull = old == &local.id();
-                        conflict = !pull && old != &r.id();
-                    } else {
-                        let stamp = git(
-                            tmp,
-                            &[
-                                "log",
-                                "-1",
-                                "--format=%ct",
-                                "--",
-                                path.strip_prefix(tmp)?.to_str().unwrap(),
-                            ],
-                        )?
+            if local.files.is_empty() {
+                pull = true
+            } else if !remote.files.is_empty() && local.files != remote.files {
+                let conflict;
+                if !last.id.is_empty() {
+                    pull = last.id == local.id();
+                    conflict = !pull && last.id != remote.id();
+                } else {
+                    let stamp = git(tmp, &["log", "-1", "--format=%ct", "--", &rel])?
                         .parse::<u64>()
                         .unwrap_or(0);
-                        if stamp == 0 || local.stamp == stamp {
-                            conflict = true
-                        } else {
-                            pull = stamp > local.stamp
+                    conflict = stamp == 0 || local.stamp == stamp;
+                    pull = stamp > local.stamp;
+                }
+                if conflict {
+                    let token = hash(format!("{url}/{name}/{}/{}", local.id(), remote.id()));
+                    if let Some((_, keep_local)) = choice.as_ref().filter(|(k, _)| *k == token) {
+                        pull = !*keep_local;
+                    } else {
+                        report.issues.push(format!("Conflict: {name}"));
+                        report.conflicts.push(Conflict {
+                            name: name.clone(),
+                            diff: diff(&dst, &path, &local, &remote, ["local", "github"]),
+                            key: token,
+                        });
+                        // An untag waits until the conflict is settled.
+                        for (_, t) in removals.iter().filter(|(n, _)| *n == name) {
+                            cfg.removed.insert(format!("{t}/{name}"));
                         }
-                    }
-                    if conflict {
-                        let token = hash(format!("{url}/{key}/{}/{}", local.id(), r.id()));
-                        if let Some((_, keep_local)) = choice.as_ref().filter(|(k, _)| *k == token)
-                        {
-                            pull = !*keep_local;
-                        } else {
-                            report.issues.push(format!("Conflict: {name}"));
-                            report.conflicts.push(Conflict {
-                                name: name.clone(),
-                                diff: diff(&dst, path, &local, r, ["local", "github"]),
-                                key: token,
-                            });
-                            continue;
-                        }
+                        continue;
                     }
                 }
-            } else if local.files.is_empty() {
-                continue;
             }
-            let (src, final_tree) = if pull {
-                let (_, path, r) = candidate.unwrap();
+            if pull {
+                agreed = Some(remote.id());
                 pulls.push(Pull {
-                    src: path.clone(),
+                    src: path,
                     dst: dst.clone(),
-                    new: r.clone(),
-                    old: local.clone(),
+                    new: remote,
+                    old: local,
                     name: name.clone(),
                 });
-                (path, r)
             } else {
-                (&dst, &local)
-            };
-            for (key, path, r) in &remote {
-                if r.files != final_tree.files {
-                    replace(src, path, final_tree, r, false)?;
-                    let rel = path.strip_prefix(tmp)?.to_str().unwrap();
-                    git(tmp, &["add", "-A", "--", rel])?;
-                    let tracked = git(tmp, &["ls-files", "-z", "--", rel])?;
+                agreed = Some(local.id());
+                if local.files != remote.files {
+                    replace(&dst, &path, &local, &remote, false)?;
+                    git(tmp, &["add", "-A", "--", &rel])?;
+                    let tracked = git(tmp, &["ls-files", "-z", "--", &rel])?;
                     ensure!(
-                        tracked.split_terminator('\0').count() == final_tree.files.len(),
+                        tracked.split_terminator('\0').count() == local.files.len(),
                         "Git ignored files in {name}. Check your ignore rules."
                     );
-                    uploads.push(format!("↑ {key}"));
+                    uploads.push(format!("↑ {name}"));
                 }
-                base.insert(key.clone(), final_tree.id());
             }
             cfg.sources.insert(name.clone(), dst.clone());
             let peer = lib.peer();
@@ -633,14 +657,27 @@ fn exchange(
                 links.push((name.clone(), dst, dest));
             }
         }
-        for (key, path) in removed {
-            git(
-                tmp,
-                &["rm", "-qr", "--", path.strip_prefix(tmp)?.to_str().unwrap()],
-            )?;
-            base.remove(&key);
-            cfg.removed.remove(&key);
-            uploads.push(format!("Untag {key}"));
+        if listed.is_none() && agreed.is_none() {
+            continue;
+        }
+        if tags != theirs {
+            manifest
+                .skills
+                .insert(name.clone(), Entry { tags: tags.clone() });
+            if !uploads.contains(&format!("↑ {name}")) {
+                uploads.push(format!("Tagged {name}"));
+            }
+        }
+        // Remote-only skills stay out of the local settings.
+        if agreed.is_some() || cfg.assigned.contains_key(&name) {
+            cfg.assigned.insert(name.clone(), tags.clone());
+            base.insert(
+                name,
+                Base {
+                    id: agreed.unwrap_or(last.id),
+                    tags,
+                },
+            );
         }
     }
     if cfg.selected.is_empty() {
@@ -648,9 +685,17 @@ fn exchange(
             .issues
             .push("Select tags in Settings to start syncing".into());
     }
+    if manifest != published {
+        let path = root.join(MANIFEST);
+        write_json(&path, &manifest)?;
+        git(
+            tmp,
+            &["add", "--", path.strip_prefix(tmp)?.to_str().unwrap()],
+        )?;
+    }
     if !uploads.is_empty() {
         if !preview {
-            git(tmp, &["commit", "-qm", "Sync skill tags"])?;
+            git(tmp, &["commit", "-qm", "Sync skills"])?;
             git(
                 tmp,
                 &["push", "-q", url, &format!("HEAD:refs/heads/{branch}")],

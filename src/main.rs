@@ -57,6 +57,11 @@ enum Cmd {
         name: String,
         to: String,
     },
+    /// Rename a skill along with its folder, links, tags and name field.
+    Rename {
+        name: String,
+        new: String,
+    },
     /// Show or choose the harness that holds the main copies.
     Main {
         provider: Option<String>,
@@ -74,6 +79,7 @@ enum Cmd {
     /// Choose a repository (owner/name or GitHub link) and comma-separated tags to sync.
     Configure {
         repo: String,
+        /// Folder inside the repository. Use / for the top level.
         #[arg(long, default_value = "skills")]
         directory: String,
         #[arg(long, value_delimiter = ',')]
@@ -232,6 +238,11 @@ fn main() -> Result<()> {
             );
             lib.set_main(&item, &to)?;
         }
+        Cmd::Rename { name, new } => {
+            let _l = lib.lock()?;
+            let item = find(&lib, &name, None)?;
+            println!("{}", lib.rename(&item, &new)?.display());
+        }
         Cmd::Main { provider } => {
             if let Some(p) = provider {
                 let _l = lib.lock()?;
@@ -327,7 +338,7 @@ fn find(lib: &Library, name: &str, provider: Option<String>) -> Result<Item> {
 }
 fn configure(lib: &mut Library, repo: String, directory: String) -> Result<()> {
     let repo = sync::parse_repo(&repo)?;
-    let directory = directory.trim_matches('/').to_owned();
+    let directory = sync::parse_directory(&directory);
     if lib.config.repo != repo || lib.config.directory != directory {
         if !lib.config.repo.is_empty() {
             lib.config.removed.clear();

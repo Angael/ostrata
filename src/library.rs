@@ -263,6 +263,23 @@ fn relink(source: &Path, links: &[PathBuf]) -> Result<()> {
     }
     Ok(())
 }
+/// SKILL.md text with another `name` in its front matter, if it has one.
+fn with_name(text: &str, name: &str) -> Option<String> {
+    let mut at = 0;
+    for (n, line) in text.split_inclusive('\n').enumerate() {
+        let body = line.trim_end();
+        if (n == 0) != (body == "---") {
+            return None;
+        }
+        if body.starts_with("name:") {
+            let end = &line[body.len()..];
+            let rest = &text[at + line.len()..];
+            return Some(format!("{}name: {name}{end}{rest}", &text[..at]));
+        }
+        at += line.len();
+    }
+    None
+}
 fn yaml(path: &Path) -> serde_yaml_ng::Value {
     serde_yaml_ng::from_str(&fs::read_to_string(path).unwrap_or_default()).unwrap_or_default()
 }
@@ -552,6 +569,74 @@ impl Library {
             link(&dst, &src)?;
         }
         relink(&dst, &links)
+    }
+    /// Rename a skill: its folder, every link, its tags and the name in SKILL.md.
+    /// Returns the new path of the skill file.
+    pub fn rename(&mut self, item: &Item, new: &str) -> Result<PathBuf> {
+        valid(new)?;
+        ensure!(!item.prompt, "Only skills can be renamed");
+        ensure!(item.name != new, "{new} already has this name");
+        ensure!(
+            copies(&self.items()?, item).len() < 2,
+            "{} has separate copies. Keep one of them first.",
+            item.name
+        );
+        let old = item.source().to_owned();
+        // A skill can also live outside the harnesses. Then only its links are renamed.
+        let owned = item
+            .routes
+            .iter()
+            .any(|r| !r.path.is_symlink() && r.path.canonicalize().is_ok_and(|p| p == old));
+        let dst = if owned {
+            old.with_file_name(new)
+        } else {
+            old.clone()
+        };
+        let mut links = BTreeSet::new();
+        for l in self.links(item) {
+            // Harness folders can be links themselves, so one link may be listed twice.
+            if l.file_name().is_some_and(|n| n == item.name.as_str()) {
+                links.insert(l.parent().unwrap().canonicalize()?.join(&item.name));
+            }
+        }
+        for path in PROVIDERS
+            .into_iter()
+            .map(|p| self.skill(p, new))
+            .chain(links.iter().map(|l| l.with_file_name(new)))
+            .chain(owned.then(|| dst.clone()))
+        {
+            ensure!(!exists(&path), "{} already exists", path.display());
+        }
+        let text = item.text()?;
+        if owned {
+            fs::rename(&old, &dst)?;
+        }
+        for l in &links {
+            unlink(l)?;
+            link(&dst, &l.with_file_name(new))?;
+        }
+        let file = if owned {
+            dst.join(item.path.file_name().unwrap())
+        } else {
+            item.path.clone()
+        };
+        if let Some(text) = with_name(&text, new) {
+            atomic(&file, text.as_bytes())?;
+        }
+        let cfg = &mut self.config;
+        if cfg.sources.get(&item.name).is_some_and(|s| *s == old) {
+            cfg.sources.remove(&item.name);
+            cfg.sources.insert(new.into(), dst);
+            let tags = cfg.assigned.remove(&item.name).unwrap_or_default();
+            for t in &tags {
+                // The next sync takes the old name off GitHub.
+                cfg.removed.insert(format!("{t}/{}", item.name));
+                cfg.removed.remove(&format!("{t}/{new}"));
+            }
+            cfg.assigned.insert(new.into(), tags);
+            self.persist()?;
+        }
+        Ok(file)
     }
     /// Replace whatever sits at `dest` with a link to `keep`. Returns the backup.
     fn supplant(&self, keep: &Item, dest: &Path, label: &str) -> Result<PathBuf> {
@@ -843,6 +928,63 @@ mod tests {
         let item = lib.find("demo", "Codex").unwrap();
         assert!(lib.tags(&item).contains("work"));
         assert_eq!(copies(&lib.items().unwrap(), &item).len(), 1);
+    }
+    #[test]
+    fn rename_moves_links_tags_and_name() {
+        let (_tmp, mut lib) = setup();
+        skill(
+            &lib,
+            "Codex",
+            "---\ndescription: a\nname: demo\n---\nname: demo\n",
+        );
+        let item = lib.find("demo", "Codex").unwrap();
+        lib.route(&item, "Claude").unwrap();
+        // A hidden harness must not be left with a broken link.
+        lib.route(&item, "Pi").unwrap();
+        lib.config.ignored.insert("Pi".into());
+        lib.assign(&item, "work").unwrap();
+        let item = lib.find("demo", "Codex").unwrap();
+        fs::create_dir_all(lib.skill("OMP", "taken")).unwrap();
+        for bad in ["taken", "demo", "../x", ""] {
+            assert!(lib.rename(&item, bad).is_err());
+        }
+        let path = lib.rename(&item, "better").unwrap();
+        assert_eq!(path, lib.skill("Codex", "better").join(SKILL));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "---\ndescription: a\nname: better\n---\nname: demo\n"
+        );
+        for p in ["Claude", "Pi"] {
+            assert!(!exists(&lib.skill(p, "demo")));
+            assert_eq!(
+                fs::read_link(lib.skill(p, "better")).unwrap(),
+                lib.skill("Codex", "better")
+            );
+        }
+        let item = lib.find("better", "Claude").unwrap();
+        assert!(lib.tags(&item).contains("work"));
+        assert!(lib.config.removed.contains("work/demo"));
+        assert!(!lib.config.assigned.contains_key("demo"));
+    }
+    #[test]
+    fn rename_needs_a_single_copy_and_keeps_outside_folders() {
+        let (tmp, mut lib) = setup();
+        skill(&lib, "Codex", "a");
+        skill(&lib, "Claude", "b");
+        let item = lib.find("demo", "Codex").unwrap();
+        assert!(lib.rename(&item, "better").is_err());
+        fs::remove_dir_all(lib.skill("Claude", "demo")).unwrap();
+        fs::remove_dir_all(lib.skill("Codex", "demo")).unwrap();
+        let outside = tmp.path().canonicalize().unwrap().join("checkout/demo");
+        atomic(&outside.join(SKILL), b"plain").unwrap();
+        link(&outside, &lib.skill("Codex", "demo")).unwrap();
+        let item = lib.find("demo", "Codex").unwrap();
+        lib.rename(&item, "better").unwrap();
+        assert!(outside.is_dir());
+        assert_eq!(
+            fs::read_link(lib.skill("Codex", "better")).unwrap(),
+            outside
+        );
     }
     #[test]
     fn main_can_move_and_turn_off() {

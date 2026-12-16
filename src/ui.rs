@@ -15,23 +15,31 @@ use gpui_kit::{
 };
 use std::{collections::BTreeMap, time::Duration};
 
-const INK: u32 = 0xf2f1ee;
-const DIM: u32 = 0x9a9da8;
-const BASE: u32 = 0x151619;
-const PANEL: u32 = 0x101114;
-const LINE: u32 = 0x2a2c31;
-const ACCENT: u32 = 0xffac78;
-const MINT: u32 = 0x95d7bd;
-const RAISED: u32 = 0x222429;
-const WARN: u32 = 0xf2cc60;
+// Slate greys: soft contrast that is easy to read for a long time.
+const INK: u32 = 0xd0d6df;
+const DIM: u32 = 0x9da7b5;
+const FAINT: u32 = 0x6d7786;
+const PANEL: u32 = 0x262b33;
+const BASE: u32 = 0x2b3139;
+const SURFACE: u32 = 0x30373f;
+const RAISED: u32 = 0x3a424d;
+const HOVER: u32 = 0x444d59;
+const LINE: u32 = 0x3d4550;
+const ACCENT: u32 = 0xf0b48c;
+const MINT: u32 = 0x9bcfba;
+const WARN: u32 = 0xe3c477;
+const ERROR: u32 = 0xf2a497;
+/// Sidebar width. The main pane and popups start here.
+const SIDE: f32 = 440.;
+const TAGS: f32 = 116.;
 fn tone(provider: &str) -> u32 {
     match provider {
-        "Codex" => 0x7fa8ff,
-        "Claude" => 0xe8916b,
-        "Agents" => 0xd9c56c,
-        "OMP" => 0xc79bf2,
-        "Pi" => 0xf08bb4,
-        _ => 0x6fd0d8,
+        "Codex" => 0x9bb8ee,
+        "Claude" => 0xe5a487,
+        "Agents" => 0xd6c681,
+        "OMP" => 0xc5aae8,
+        "Pi" => 0xe8a0bd,
+        _ => 0x85cbd1,
     }
 }
 fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
@@ -53,7 +61,7 @@ fn hint(s: impl Into<String>) -> Div {
 fn glyph(name: &str) -> Svg {
     svg()
         .path(format!("icons/{name}.svg"))
-        .text_color(rgb(0xbabdc7))
+        .text_color(rgb(DIM))
         .size(px(16.))
         .flex_shrink_0()
 }
@@ -82,8 +90,8 @@ fn mark(provider: &str, on: bool) -> Div {
     row()
         .gap_1()
         .text_size(px(11.))
-        .text_color(rgb(if on { tone(provider) } else { 0x656771 }))
-        .child(dot(if on { tone(provider) } else { 0x484b54 }).size(px(6.)))
+        .text_color(rgb(if on { tone(provider) } else { FAINT }))
+        .child(dot(if on { tone(provider) } else { FAINT }).size(px(6.)))
         .child(provider.to_owned())
         .when(!on, |d| d.line_through())
 }
@@ -93,13 +101,13 @@ fn switch(on: bool) -> Div {
         .h(px(18.))
         .px(px(3.))
         .rounded_full()
-        .bg(rgb(if on { MINT } else { 0x484b54 }))
+        .bg(rgb(if on { MINT } else { FAINT }))
         .when(on, |d| d.justify_end())
         .child(
             div()
                 .rounded_full()
                 .size(px(12.))
-                .bg(rgb(if on { 0x143529 } else { INK })),
+                .bg(rgb(if on { 0x23453a } else { INK })),
         )
 }
 fn period(m: u32) -> String {
@@ -133,8 +141,11 @@ enum Do {
     Toggle(usize),
     Menu(Menu),
     Close,
-    Filter(String),
+    /// Show only skills that a harness has, or only those it lacks.
+    Filter(Option<(String, bool)>),
     Create,
+    StartRename,
+    Rename,
     /// Turn the shown item on or off for one harness.
     Place(String),
     Replace(String),
@@ -166,7 +177,10 @@ struct Workspace {
     prompts: bool,
     settings: bool,
     menu: Option<Menu>,
-    filter: String,
+    filter: Option<(String, bool)>,
+    /// The title is being edited in place.
+    renaming: bool,
+    title: Entity<InputState>,
     search: Entity<InputState>,
     name: Entity<InputState>,
     tag: Entity<InputState>,
@@ -186,6 +200,14 @@ struct Workspace {
     /// Items with separate copies, and whether those copies are identical.
     duplicates: BTreeMap<String, bool>,
     diff: Option<(usize, String)>,
+}
+/// The synced folder as shown in Settings, where `/` is the top level.
+fn folder(cfg: &Config) -> &str {
+    if cfg.directory.is_empty() {
+        "/"
+    } else {
+        &cfg.directory
+    }
 }
 fn key(item: &Item) -> &str {
     if item.prompt { "@prompt" } else { &item.name }
@@ -209,7 +231,7 @@ fn button(
         .px_2()
         .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
-        .hover(|d| d.bg(rgb(0x32353b)))
+        .hover(|d| d.bg(rgb(HOVER)))
         .when(!icon.is_empty(), |d| d.child(glyph(icon)))
         .when(!label.is_empty(), |d| d.child(label))
         .on_click(cx.listener(move |v, e: &ClickEvent, w, c| {
@@ -222,8 +244,8 @@ fn primary(id: &'static str, label: &str, action: Do, cx: &Cx) -> Stateful<Div> 
     button(id, label, "", action, cx)
         .px_4()
         .bg(rgb(ACCENT))
-        .text_color(rgb(0x291e18))
-        .hover(|d| d.bg(rgb(0xffc096)))
+        .text_color(rgb(0x2e2620))
+        .hover(|d| d.bg(rgb(0xf7c8a8)))
 }
 fn field(
     placeholder: &'static str,
@@ -255,7 +277,7 @@ impl Workspace {
         cx.observe(&minutes, |_, _, cx| cx.notify()).detach();
         let mut v = Self {
             repo: field("owner/repository or GitHub link", &cfg.repo, w, cx),
-            directory: field("Repository root", &cfg.directory, w, cx),
+            directory: field("skills", folder(cfg), w, cx),
             minutes,
             name: field("Skill name", "", w, cx),
             tag: field("New tag", "", w, cx),
@@ -268,7 +290,9 @@ impl Workspace {
             prompts: false,
             settings: false,
             menu: None,
-            filter: String::new(),
+            filter: None,
+            renaming: false,
+            title: field("Skill name", "", w, cx),
             original: String::new(),
             notice: String::new(),
             busy: false,
@@ -281,6 +305,7 @@ impl Workspace {
         };
         for (input, action) in [
             (&v.name, Do::Create),
+            (&v.title, Do::Rename),
             (&v.tag, Do::AddTag),
             (&v.repo, Do::Configure),
             (&v.directory, Do::Configure),
@@ -385,6 +410,21 @@ impl Workspace {
             copies(&self.items, &self.items[n])
         }
     }
+    /// Whether a harness can use this row's skill or prompt.
+    fn active(&self, n: usize, p: &str) -> bool {
+        self.group(n)
+            .iter()
+            .filter(|c| self.items[**c].path.exists())
+            .flat_map(|c| &self.items[*c].routes)
+            .any(|r| r.provider == p && !matches!(r.mode.as_str(), "Disabled" | "Off"))
+    }
+    /// Visible harnesses on this computer that lack this skill.
+    fn missing(&self, n: usize) -> Vec<&'static str> {
+        PROVIDERS
+            .into_iter()
+            .filter(|p| self.lib.shown(p) && self.lib.roots[*p].is_dir() && !self.active(n, p))
+            .collect()
+    }
     /// List rows after search and filter. Copies of a skill share one row.
     fn visible(&self, cx: &App) -> Vec<usize> {
         let q = self.search.read(cx).value().trim().to_lowercase();
@@ -395,17 +435,19 @@ impl Workspace {
                     return false;
                 }
                 let mut text = format!("{} {}", item.name, item.description);
-                let mut shown = self.filter.is_empty();
                 for c in self.group(*n) {
                     let c = &self.items[c];
                     for r in &c.routes {
-                        shown |= r.provider == self.filter;
                         text += &format!(" {}", r.provider);
                     }
                     for t in self.lib.tags(c) {
                         text += &format!(" {t}");
                     }
                 }
+                let shown = match &self.filter {
+                    None => true,
+                    Some((p, missing)) => self.active(*n, p) != *missing,
+                };
                 shown && text.to_lowercase().contains(&q)
             })
             .collect()
@@ -457,6 +499,7 @@ impl Workspace {
             .transpose()?
             .unwrap_or_default();
         self.selected = n;
+        self.renaming = false;
         self.diff = None;
         self.original = text;
         self.editor = editor(&self.original, w, cx);
@@ -507,6 +550,7 @@ impl Workspace {
     fn perform(&mut self, a: Do, w: &mut Window, cx: &mut Cx) -> Result<()> {
         if matches!(a, Do::Close) {
             self.menu = None;
+            self.renaming = false;
             return Ok(());
         }
         ensure!(!self.busy, "Sync in progress");
@@ -578,7 +622,7 @@ impl Workspace {
             Do::Page(p) => {
                 self.settings = false;
                 self.prompts = p;
-                self.filter.clear();
+                self.filter = None;
                 self.search.update(cx, |s, c| s.set_value("", w, c));
                 self.reload(w, cx)?;
             }
@@ -612,13 +656,36 @@ impl Workspace {
                 let path = self.lib.create(&name, &provider)?;
                 self.settings = false;
                 self.prompts = false;
-                self.filter.clear();
+                self.filter = None;
                 self.name.update(cx, |s, c| s.set_value("", w, c));
                 self.search.update(cx, |s, c| s.set_value("", w, c));
                 self.reload(w, cx)?;
                 if let Some(n) = self.items.iter().position(|i| i.path == path) {
                     self.load(n, w, cx)?;
                 }
+            }
+            Do::StartRename => {
+                let name = self.items[self.selected].name.clone();
+                self.title.update(cx, |s, c| {
+                    s.set_value(name, w, c);
+                    s.focus(w, c)
+                });
+                self.renaming = true;
+            }
+            Do::Rename => {
+                let item = self.items[self.selected].clone();
+                let name = self.title.read(cx).value().trim().to_owned();
+                if name == item.name {
+                    self.renaming = false;
+                    return Ok(());
+                }
+                let _lock = self.lib.lock()?;
+                let path = self.lib.rename(&item, &name)?;
+                self.reload(w, cx)?;
+                if let Some(n) = self.items.iter().position(|i| i.path == path) {
+                    self.load(n, w, cx)?;
+                }
+                self.notice = format!("Renamed {} to {name}", item.name);
             }
             Do::Place(p) => {
                 let _lock = self.lib.lock()?;
@@ -780,7 +847,7 @@ impl Workspace {
                 if !ignored.remove(&p) {
                     ignored.insert(p);
                 }
-                self.filter.clear();
+                self.filter = None;
                 self.persist()?;
                 self.reload(w, cx)?;
             }
@@ -830,7 +897,7 @@ impl Workspace {
                 self.repo
                     .update(cx, |v, c| v.set_value(self.lib.config.repo.clone(), w, c));
                 self.directory.update(cx, |v, c| {
-                    v.set_value(self.lib.config.directory.clone(), w, c)
+                    v.set_value(folder(&self.lib.config).to_owned(), w, c)
                 });
                 self.reload(w, cx)?;
             }
@@ -957,18 +1024,6 @@ impl Workspace {
         for n in rows {
             let item = &self.items[n];
             let group = self.group(n);
-            let mut marks = row().flex_wrap().gap_x_2().gap_y_1();
-            for p in PROVIDERS {
-                let mut routes = group
-                    .iter()
-                    .flat_map(|c| &self.items[*c].routes)
-                    .filter(|r| r.provider == p)
-                    .peekable();
-                if routes.peek().is_some() && (!item.prompt || item.path.exists()) {
-                    let on = routes.any(|r| !matches!(r.mode.as_str(), "Disabled" | "Off"));
-                    marks = marks.child(mark(p, on));
-                }
-            }
             let assigned: Names = group
                 .iter()
                 .flat_map(|c| self.lib.tags(&self.items[*c]))
@@ -984,18 +1039,27 @@ impl Workspace {
                 format!("{} prompt", item.routes[0].provider)
             };
             let enabled = !item.off() && (!item.prompt || item.path.exists());
+            // A skill everywhere is the normal case, so only exceptions are shown.
+            let (lead, marks) = if item.prompt {
+                let users = PROVIDERS.into_iter().filter(|p| self.active(n, p));
+                ("Used by", users.collect())
+            } else if enabled {
+                ("Not in", self.missing(n))
+            } else {
+                ("Turned off", vec![])
+            };
             let line = row()
                 .id(("item", n))
                 .cursor_pointer()
                 .flex_shrink_0()
                 .rounded_lg()
                 .px_3()
-                .py_2()
-                .min_h(px(60.))
+                .py(px(6.))
+                .min_h(px(46.))
                 .border_1()
-                .border_color(rgb(if selected { 0x534035 } else { PANEL }))
-                .when(selected, |d| d.bg(rgb(0x30251f)))
-                .when(!selected, |d| d.hover(|h| h.bg(rgb(0x1e2024))))
+                .border_color(rgb(if selected { 0x525c6a } else { PANEL }))
+                .when(selected, |d| d.bg(rgb(RAISED)))
+                .when(!selected, |d| d.hover(|h| h.bg(rgb(0x2e343d))))
                 .child(
                     col()
                         .flex_1()
@@ -1014,18 +1078,15 @@ impl Workspace {
                                 }))
                                 .child(title),
                         )
-                        .child(marks)
-                        .when(!assigned.is_empty(), |d| {
-                            d.child(row().flex_wrap().gap_1().children(assigned.iter().map(|t| {
-                                div()
-                                    .max_w_full()
-                                    .rounded_sm()
-                                    .px(px(6.))
-                                    .bg(rgb(0x3a2b22))
-                                    .text_size(px(11.))
-                                    .text_color(rgb(ACCENT))
-                                    .child(t.clone())
-                            })))
+                        .when(!marks.is_empty() || !enabled && !item.prompt, |d| {
+                            d.child(
+                                row()
+                                    .flex_wrap()
+                                    .gap_x_2()
+                                    .gap_y_1()
+                                    .child(hint(lead).text_size(px(11.)))
+                                    .children(marks.into_iter().map(|p| mark(p, true))),
+                            )
                         })
                         .when(group.len() > 1, |d| {
                             d.child(
@@ -1037,6 +1098,24 @@ impl Workspace {
                 )
                 .when(!item.prompt, |d| {
                     d.child(
+                        row()
+                            .w(px(TAGS))
+                            .flex_shrink_0()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(assigned.iter().map(|t| {
+                                div()
+                                    .max_w_full()
+                                    .truncate()
+                                    .rounded_sm()
+                                    .px(px(6.))
+                                    .bg(rgb(if selected { HOVER } else { RAISED }))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(ACCENT))
+                                    .child(t.clone())
+                            })),
+                    )
+                    .child(
                         row()
                             .id(("toggle", n))
                             .py_2()
@@ -1062,7 +1141,7 @@ impl Workspace {
         let same = self.same_skills();
         col()
             .h_full()
-            .w(px(306.))
+            .w(px(SIDE))
             .flex_shrink_0()
             .bg(rgb(PANEL))
             .border_r_1()
@@ -1095,7 +1174,7 @@ impl Workspace {
                 row()
                     .mx_4()
                     .mb_4()
-                    .bg(rgb(0x1b1c20))
+                    .bg(rgb(BASE))
                     .rounded_lg()
                     .p_1()
                     .gap_1()
@@ -1105,7 +1184,7 @@ impl Workspace {
                             .map(|(p, s, icon)| {
                                 button(s, s, icon, Do::Page(p), cx)
                                     .flex_1()
-                                    .when(p == self.prompts, |d| d.bg(rgb(0x34363e)))
+                                    .when(p == self.prompts, |d| d.bg(rgb(RAISED)))
                                     .when(p != self.prompts, |d| d.text_color(rgb(DIM)))
                             }),
                     ),
@@ -1124,21 +1203,17 @@ impl Workspace {
                     .child(
                         button(
                             "filter",
-                            if self.filter.is_empty() {
-                                "All harnesses"
-                            } else {
-                                &self.filter
+                            match &self.filter {
+                                None => "All harnesses".into(),
+                                Some((p, true)) => format!("Not in {p}"),
+                                Some((p, false)) => format!("In {p}"),
                             },
                             "chevron-down",
                             Do::Menu(Menu::Filter),
                             cx,
                         )
-                        .tooltip(tip("Show only what one harness uses"))
-                        .text_color(rgb(if self.filter.is_empty() {
-                            DIM
-                        } else {
-                            tone(&self.filter)
-                        })),
+                        .tooltip(tip("Show only what one harness uses or lacks"))
+                        .text_color(rgb(self.filter.as_ref().map_or(DIM, |(p, _)| tone(p)))),
                     )
                     .child(spacer())
                     .when(!self.prompts, |d| {
@@ -1157,7 +1232,7 @@ impl Workspace {
                         .p_3()
                         .gap_2()
                         .rounded_lg()
-                        .bg(rgb(0x2b271a))
+                        .bg(rgb(0x36352f))
                         .child(hint(match same.len() {
                             1 => "1 skill has identical copies".to_owned(),
                             n => format!("{n} skills have identical copies"),
@@ -1172,6 +1247,19 @@ impl Workspace {
                                     same.join(", ")
                                 ))),
                         ),
+                )
+            })
+            .when(count > 0 && !self.prompts, |d| {
+                let label = |s: &str| hint(s).text_size(px(11.)).text_color(rgb(DIM));
+                // Matches the padding, border and switch of the rows below.
+                d.child(
+                    row()
+                        .flex_shrink_0()
+                        .px(px(25.))
+                        .pb_1()
+                        .child(label("Skill").flex_1())
+                        .child(label("Tags").w(px(TAGS)))
+                        .child(div().w(px(32.))),
                 )
             })
             .child(list)
@@ -1213,7 +1301,7 @@ impl Workspace {
                     .min_w_0()
                     .child(
                         row()
-                            .child(dot(if cfg.scheduled { MINT } else { 0x656771 }))
+                            .child(dot(if cfg.scheduled { MINT } else { FAINT }))
                             .child("GitHub sync"),
                     )
                     .child(hint(status).truncate()),
@@ -1229,8 +1317,8 @@ impl Workspace {
                 .gap_3()
                 .rounded_lg()
                 .border_1()
-                .border_color(rgb(0x5c5030))
-                .bg(rgb(0x211f19))
+                .border_color(rgb(0x5f5a45))
+                .bg(rgb(0x33332f))
         };
         if item.prompt && !item.path.exists() {
             let p = item.routes[0].provider.clone();
@@ -1375,7 +1463,7 @@ impl Workspace {
                         .flex_shrink_0()
                         .text_color(rgb(match line.as_bytes().first() {
                             Some(b'+') => MINT,
-                            Some(b'-') => 0xff9a87,
+                            Some(b'-') => ERROR,
                             _ => DIM,
                         }))
                         .child(line.to_owned()),
@@ -1457,15 +1545,15 @@ impl Workspace {
                     .border_color(if on {
                         rgba((tone(p) << 8) | 0x88)
                     } else {
-                        rgb(0x37393e)
+                        rgb(LINE)
                     })
                     .when(on, |d| d.bg(rgba((tone(p) << 8) | 0x1c)))
-                    .hover(|d| d.bg(rgb(0x32353b)))
+                    .hover(|d| d.bg(rgb(HOVER)))
                     .px_2()
                     .h(px(29.))
                     .text_size(px(12.))
                     .text_color(rgb(if on { tone(p) } else { DIM }))
-                    .child(dot(if on { tone(p) } else { 0x484b54 }))
+                    .child(dot(if on { tone(p) } else { FAINT }))
                     .child(p)
                     .when(!icon.is_empty(), |d| {
                         d.child(glyph(icon).size(px(12.)).text_color(rgb(if on {
@@ -1494,6 +1582,47 @@ impl Workspace {
                     "Choose which harness holds the main copy and replace separate copies",
                 )),
         )
+    }
+    /// The title. Clicking a skill's name turns it into a field.
+    fn heading(&self, item: &Item, cx: &Cx) -> Stateful<Div> {
+        let title = row()
+            .id("title")
+            .h(px(40.))
+            .min_w_0()
+            .text_size(px(27.))
+            .font_weight(FontWeight::SEMIBOLD);
+        if item.prompt {
+            return title.child(if item.routes.len() > 1 {
+                "Global prompt".into()
+            } else {
+                format!("{} prompt", item.routes[0].provider)
+            });
+        }
+        if self.renaming {
+            return title
+                .text_size(px(14.))
+                .child(
+                    div()
+                        .w(px(300.))
+                        .flex_shrink(1.)
+                        .child(Input::new(&self.title)),
+                )
+                .child(primary("rename", "Rename", Do::Rename, cx).tooltip(tip(
+                    "Rename the folder, its links and the name in SKILL.md (Enter)",
+                )))
+                .child(
+                    button("cancel-rename", "", "x", Do::Close, cx).tooltip(tip("Cancel (Esc)")),
+                );
+        }
+        title
+            .cursor_text()
+            .rounded_md()
+            .mx(px(-8.))
+            .px_2()
+            .hover(|d| d.bg(rgb(RAISED)))
+            .child(div().truncate().child(item.name.clone()))
+            .tooltip(tip("Click to rename"))
+            .on_click(cx.listener(|v, _: &ClickEvent, w, c| v.act(Do::StartRename, w, c)))
     }
     fn document(&self, cx: &Cx) -> Div {
         let Some(item) = self.items.get(self.selected) else {
@@ -1554,43 +1683,27 @@ impl Workspace {
                     .py_5()
                     .gap_3()
                     .flex_shrink_0()
-                    .child(
-                        row()
-                            .child(
-                                div()
-                                    .text_size(px(27.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(if !item.prompt {
-                                        item.name.clone()
-                                    } else if item.routes.len() > 1 {
-                                        "Global prompt".into()
+                    .child(row().child(self.heading(item, cx)).child(spacer()).when(
+                        !item.prompt,
+                        |d| {
+                            d.child(
+                                button(
+                                    "tag",
+                                    if tags.is_empty() {
+                                        "Add tag".into()
                                     } else {
-                                        format!("{} prompt", item.routes[0].provider)
-                                    }),
-                            )
-                            .child(spacer())
-                            .when(!item.prompt, |d| {
-                                d.child(
-                                    button(
-                                        "tag",
-                                        if tags.is_empty() {
-                                            "Add tag".into()
-                                        } else {
-                                            tags.into_iter().collect::<Vec<_>>().join(", ")
-                                        },
-                                        "tag",
-                                        Do::Menu(Menu::Tag),
-                                        cx,
-                                    )
-                                    .tooltip(tip(
-                                        "Tags decide which skills sync to which computers",
-                                    ))
-                                    .bg(rgb(0x30251f))
-                                    .text_color(rgb(ACCENT)),
+                                        tags.into_iter().collect::<Vec<_>>().join(", ")
+                                    },
+                                    "tag",
+                                    Do::Menu(Menu::Tag),
+                                    cx,
                                 )
-                            }),
-                    )
+                                .tooltip(tip("Tags decide which skills sync to which computers"))
+                                .bg(rgb(RAISED))
+                                .text_color(rgb(ACCENT)),
+                            )
+                        },
+                    ))
                     .when(!item.description.is_empty(), |d| {
                         d.child(
                             hint(
@@ -1614,14 +1727,14 @@ impl Workspace {
                     .rounded_lg()
                     .border_1()
                     .border_color(rgb(LINE))
-                    .bg(rgb(PANEL))
+                    .bg(rgb(SURFACE))
                     .overflow_hidden()
                     .child(
                         row()
                             .px_4()
                             .h(px(42.))
                             .flex_shrink_0()
-                            .bg(rgb(0x1d1e22))
+                            .bg(rgb(BASE))
                             .border_b_1()
                             .border_color(rgb(LINE))
                             .child(glyph("file-text").text_color(rgb(ACCENT)))
@@ -1749,7 +1862,7 @@ impl Workspace {
             .unwrap_or(0);
         let typed = self.repo.read(cx).value().trim().to_owned();
         let changed = sync::parse_repo(&typed).unwrap_or(typed) != cfg.repo
-            || self.directory.read(cx).value().trim() != cfg.directory;
+            || sync::parse_directory(&self.directory.read(cx).value()) != cfg.directory;
         let (label, ready, color, status) = match &self.repo_state {
             RepoState::Unknown => (
                 "Save",
@@ -1785,7 +1898,7 @@ impl Workspace {
                     }
                 ),
             ),
-            RepoState::Failed(e) => ("Save", changed, 0xff9a87, format!("Could not check: {e}")),
+            RepoState::Failed(e) => ("Save", changed, ERROR, format!("Could not check: {e}")),
         };
         let repository = row()
             .items_end()
@@ -1822,6 +1935,14 @@ impl Workspace {
                     .text_color(rgb(DIM))
                     .child(label)
             });
+        let layout = hint(format!(
+            "Each skill is stored once as {}<skill>. Tags are listed in {} next to them.",
+            match sync::parse_directory(&self.directory.read(cx).value()) {
+                d if d.is_empty() => d,
+                d => format!("{d}/"),
+            },
+            sync::MANIFEST
+        ));
         let status = row()
             .child(dot(color))
             .child(hint(status).flex_1().min_w_0());
@@ -1892,7 +2013,7 @@ impl Workspace {
             .child(row().child(div().text_size(px(25.)).font_weight(FontWeight::SEMIBOLD).child("Settings")).child(spacer()).child(button("done","Done","check",Do::Settings,cx)))
             .child(block().child(head("Visible harnesses")).child(hint("Choose which harnesses appear in the library.")).child(providers))
             .child(block().child(head("Main harness")).child(hint("Real files live here and other harnesses link to them. Applies to new, downloaded and merged skills. To move an existing one, open it and use Manage.")).child(mains))
-            .child(block().child(head("GitHub repository")).child(repository).child(status).child(commands))
+            .child(block().child(head("GitHub repository")).child(repository).child(layout).child(status).child(commands))
             .child(block().child(head("Tags to sync")).child(hint("Skills with a checked tag sync with this computer. Preview finds tags already in your repository.")).child(tags).child(add_tag))
             .child(block().child(timer).child(hint("Runs while Ostrata is closed. Notifications appear only when files or links change.")).child(frequency))
             .when(!self.report.time.is_empty(),|d|d.child(block().child(head(&format!("Sync report   ·   {}",self.report.time))).child(hint(self.report.summary()))));
@@ -1941,28 +2062,31 @@ impl Workspace {
             .gap_2()
             .rounded_lg()
             .shadow_lg()
-            .bg(rgb(0x24262b))
+            .bg(rgb(0x343b45))
             .border_1()
-            .border_color(rgb(0x42454e))
+            .border_color(rgb(0x4d5663))
             .occlude();
         match m {
             Menu::Filter => {
                 panel = panel.top(px(196.)).left(px(14.)).child(
-                    button("all", "All harnesses", "", Do::Filter(String::new()), cx)
-                        .justify_start(),
+                    button("all", "All harnesses", "", Do::Filter(None), cx).justify_start(),
                 );
-                for p in PROVIDERS.into_iter().filter(|p| self.lib.shown(p)) {
-                    panel = panel.child(
-                        button(
-                            p,
-                            p,
-                            if self.filter == p { "check" } else { "" },
-                            Do::Filter(p.into()),
-                            cx,
+                for missing in [true, false] {
+                    for p in PROVIDERS.into_iter().filter(|p| self.lib.shown(p)) {
+                        let choice = Some((p.to_owned(), missing));
+                        let label = format!("{} {p}", if missing { "Not in" } else { "In" });
+                        panel = panel.child(
+                            button(
+                                label.clone(),
+                                label,
+                                if self.filter == choice { "check" } else { "" },
+                                Do::Filter(choice),
+                                cx,
+                            )
+                            .text_color(rgb(tone(p)))
+                            .justify_start(),
                         )
-                        .text_color(rgb(tone(p)))
-                        .justify_start(),
-                    )
+                    }
                 }
             }
             Menu::New => {
@@ -1975,7 +2099,7 @@ impl Workspace {
             }
             Menu::Tag => {
                 panel = panel.right(px(24.)).top(px(123.)).child(hint(
-                    "Assign tags · removing a synced tag removes its GitHub copy at next sync.",
+                    "Assign tags · removing the last tag takes the skill off GitHub at the next sync.",
                 ));
                 if let Some(i) = self.items.get(self.selected) {
                     let tags = self.lib.tags(i);
@@ -2003,7 +2127,7 @@ impl Workspace {
                 panel = panel
                     .w(px(420.))
                     .top(px(196.))
-                    .left(px(330.))
+                    .left(px(SIDE + 24.))
                     .child("Where this lives")
                     .child(hint(
                         "One harness holds the real files (the main copy). The others link to it.",
@@ -2101,11 +2225,11 @@ impl Render for Workspace {
                     .rounded_lg()
                     .shadow_lg()
                     .border_1()
-                    .border_color(rgb(0x5a4638))
+                    .border_color(rgb(0x5d5a58))
                     .px_5()
                     .py_2()
-                    .bg(rgb(0x302822))
-                    .text_color(rgb(if self.error { 0xff9a87 } else { ACCENT }))
+                    .bg(rgb(0x3b4049))
+                    .text_color(rgb(if self.error { ERROR } else { ACCENT }))
                     .child(div().flex_1().min_w_0().child(if self.busy {
                         "Working…".into()
                     } else {
@@ -2138,12 +2262,50 @@ impl Render for Workspace {
             }))
     }
 }
+/// Match the editor, fields and tooltips to the slate palette.
+fn slate(theme: &mut Theme) {
+    let c = |hex: u32| Hsla::from(rgb(hex));
+    theme.colors.background = c(BASE);
+    theme.colors.foreground = c(INK);
+    theme.colors.muted = c(RAISED);
+    theme.colors.muted_foreground = c(DIM);
+    theme.colors.border = c(LINE);
+    theme.colors.input = c(0x4d5663);
+    theme.colors.popover = c(0x3b434e);
+    theme.colors.popover_foreground = c(INK);
+    theme.colors.accent = c(RAISED);
+    theme.colors.accent_foreground = c(INK);
+    theme.colors.ring = c(0x7f8da1);
+    theme.colors.caret = c(ACCENT);
+    theme.colors.selection = c(0x4a5a70);
+    let highlight = std::sync::Arc::make_mut(&mut theme.highlight_theme);
+    let style = &mut highlight.style;
+    style.editor_background = Some(c(SURFACE));
+    style.editor_gutter_background = Some(c(SURFACE));
+    style.editor_foreground = Some(c(INK));
+    style.editor_active_line = Some(c(0x373f49));
+    style.editor_line_number = Some(c(FAINT));
+    style.editor_active_line_number = Some(c(DIM));
+    let ink = |style: serde_json::Value| serde_json::from_value(style).ok();
+    let syntax = &mut style.syntax;
+    syntax.title = ink(serde_json::json!({"color": "#e8bd9a", "font_weight": 600}));
+    syntax.link_text = ink(serde_json::json!({"color": "#9bb8ee"}));
+    syntax.link_uri = ink(serde_json::json!({"color": "#8fa9cf", "font_style": "italic"}));
+    for text in [
+        &mut syntax.string,
+        &mut syntax.text_literal,
+        &mut syntax.text_code_span,
+    ] {
+        *text = ink(serde_json::json!({"color": "#aeceaa"}));
+    }
+}
 pub fn launch(lib: Library) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            Theme::update(cx, slate);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit()
@@ -2153,10 +2315,10 @@ pub fn launch(lib: Library) {
             let opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1180.), px(800.)),
+                    size(px(1300.), px(820.)),
                     cx,
                 ))),
-                window_min_size: Some(size(px(930.), px(640.))),
+                window_min_size: Some(size(px(1040.), px(640.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Ostrata".into()),
                     ..Default::default()

@@ -77,8 +77,12 @@ impl Fixture {
         s.script("notify-send", r#"echo "$*" >> "$HOME/notifications""#);
         s.script("systemctl", r#"echo "$*" >> "$HOME/timer""#);
         s.git(&["init", "-b", "main", "src"]);
-        s.write("src/assets/skills/team/demo/SKILL.md", "original");
-        s.write("src/assets/skills/local/other/SKILL.md", "other");
+        s.write("src/assets/skills/demo/SKILL.md", "original");
+        s.write("src/assets/skills/other/SKILL.md", "other");
+        s.write(
+            "src/assets/skills/ostrata.json",
+            r#"{"version":1,"skills":{"demo":{"tags":["team"]},"other":{"tags":["local"]}}}"#,
+        );
         s.git(&["-C", "src", "add", "."]);
         s.git(&["-C", "src", "commit", "-m", "init"]);
         s.git(&["clone", "--bare", "src", "remote.git"]);
@@ -93,15 +97,33 @@ impl Fixture {
         s
     }
     fn publish(&self) {
-        self.write("src/assets/skills/team/demo/SKILL.md", "remote edit");
+        self.publish_text("remote edit")
+    }
+    fn publish_text(&self, text: &str) {
+        self.git(&["-C", "src", "pull", "-q", "../remote.git", "main"]);
+        self.write("src/assets/skills/demo/SKILL.md", text);
         self.git(&["-C", "src", "commit", "-am", "update"]);
         self.git(&["-C", "src", "push", "../remote.git", "main"]);
     }
-    fn remote(&self, tag: &str) -> String {
+    fn remote(&self, path: &str) -> String {
         self.git(&[
             "--git-dir=remote.git",
             "show",
-            &format!("main:assets/skills/{tag}/demo/SKILL.md"),
+            &format!("main:assets/skills/{path}"),
+        ])
+    }
+    fn tags(&self, name: &str) -> Vec<String> {
+        let manifest: serde_json::Value =
+            serde_json::from_str(&self.remote("ostrata.json")).unwrap();
+        serde_json::from_value(manifest["skills"][name]["tags"].clone()).unwrap_or_default()
+    }
+    fn tree(&self) -> String {
+        self.git(&[
+            "--git-dir=remote.git",
+            "ls-tree",
+            "-r",
+            "--name-only",
+            "main",
         ])
     }
 }
@@ -124,7 +146,7 @@ fn preview_and_change_notifications() {
     );
     f.write(DEMO, "edit");
     f.cli(&["sync", "--background"]);
-    assert_eq!(f.remote("team"), "edit");
+    assert_eq!(f.remote("demo/SKILL.md"), "edit");
     assert_eq!(
         fs::read_to_string(f.path("notifications"))
             .unwrap()
@@ -137,15 +159,22 @@ fn preview_and_change_notifications() {
 fn conflict_preserves_both() {
     let f = Fixture::new();
     f.cli(&["sync"]);
+    f.cli(&["tag", "demo", "work"]);
+    f.cli(&["sync"]);
     f.write(DEMO, "local edit");
     f.publish();
+    f.cli(&["tag", "demo", "work"]);
     let output = f.call(env!("CARGO_BIN_EXE_ostrata"), &["sync"], 2);
     assert!(
         output.contains("-local edit") && output.contains("+remote edit"),
         "{output}"
     );
-    assert_eq!(f.remote("team"), "remote edit");
+    assert_eq!(f.remote("demo/SKILL.md"), "remote edit");
     assert_eq!(fs::read_to_string(f.path(DEMO)).unwrap(), "local edit");
+    // The untag waits for the conflict instead of getting lost.
+    f.publish_text("local edit");
+    f.cli(&["sync"]);
+    assert_eq!(f.tags("demo"), ["team"]);
 }
 #[test]
 fn tags_and_disabled_state() {
@@ -158,16 +187,85 @@ fn tags_and_disabled_state() {
     assert!(!f.path(DEMO).exists());
     f.cli(&["tag", "demo", "work"]);
     f.cli(&["sync"]);
-    assert_eq!(f.remote("work"), "remote edit");
+    // Another tag adds a label, not a second copy.
+    assert_eq!(f.tags("demo"), ["team", "work"]);
+    assert_eq!(f.tree().matches("SKILL.md").count(), 2);
     f.cli(&["tag", "demo", "team"]);
     f.cli(&["sync"]);
-    assert!(
-        !f.git(&["--git-dir=remote.git", "ls-tree", "-r", "HEAD"])
-            .contains("team/demo")
-    );
-    assert_eq!(f.remote("work"), "remote edit");
+    assert_eq!(f.tags("demo"), ["work"]);
+    assert_eq!(f.remote("demo/SKILL.md"), "remote edit");
+    f.cli(&["tag", "demo", "work"]);
+    f.cli(&["sync"]);
+    assert!(!f.tree().contains("demo") && f.tree().contains("other"));
+    assert!(f.cli(&["sync"]).contains("Up to date"));
     f.cli(&["toggle", "demo"]);
     assert!(f.path(DEMO).exists());
+}
+#[test]
+fn rename_replaces_the_remote_folder() {
+    let f = Fixture::new();
+    f.cli(&["sync"]);
+    f.cli(&["rename", "demo", "better"]);
+    f.cli(&["sync"]);
+    assert_eq!(f.remote("better/SKILL.md"), "original");
+    assert_eq!(f.tags("better"), ["team"]);
+    assert!(!f.tree().contains("demo"));
+    assert!(f.path(".claude/skills/better").is_symlink());
+    assert!(!f.path(".codex/skills/demo").exists());
+}
+#[test]
+fn remote_changes_survive_untagging_and_removal_is_respected() {
+    let f = Fixture::new();
+    f.cli(&["sync"]);
+    f.publish();
+    f.cli(&["tag", "demo", "team"]);
+    let output = f.call(env!("CARGO_BIN_EXE_ostrata"), &["sync"], 2);
+    assert!(output.contains("changed on GitHub"), "{output}");
+    assert_eq!(f.tags("demo"), ["team"]);
+    assert_eq!(fs::read_to_string(f.path(DEMO)).unwrap(), "remote edit");
+    // Removed on another computer: the local files stay but are not uploaded again.
+    f.git(&["-C", "src", "rm", "-qr", "assets/skills/demo"]);
+    f.write("src/assets/skills/ostrata.json", r#"{"version":1}"#);
+    f.git(&["-C", "src", "commit", "-am", "remove"]);
+    f.git(&["-C", "src", "push", "../remote.git", "main"]);
+    assert!(f.cli(&["sync"]).contains("Up to date"));
+    assert!(f.path(DEMO).exists() && !f.tree().contains("demo"));
+}
+#[test]
+fn unselected_tags_stay_local_and_default_folder_is_skills() {
+    let f = Fixture::new();
+    f.cli(&[
+        "configure",
+        "test/demo",
+        "--directory",
+        "",
+        "--tags",
+        "work",
+    ]);
+    for (name, tag) in [("review", "work"), ("secret", "private")] {
+        f.cli(&["create", name]);
+        f.cli(&["tag", name, tag]);
+    }
+    f.cli(&["sync"]);
+    let tree = f.tree();
+    assert!(tree.contains("\nskills/ostrata.json\nskills/review/SKILL.md"));
+    assert!(!tree.contains("secret"));
+    f.write("src/assets/skills/ostrata.json", r#"{"version":2}"#);
+    f.git(&["-C", "src", "pull", "-q", "../remote.git", "main"]);
+    f.git(&["-C", "src", "commit", "-am", "newer"]);
+    f.git(&["-C", "src", "push", "../remote.git", "main"]);
+    f.cli(&[
+        "configure",
+        "test/demo",
+        "--directory",
+        "assets/skills",
+        "--tags",
+        "work",
+    ]);
+    assert!(
+        f.call(env!("CARGO_BIN_EXE_ostrata"), &["sync"], 1)
+            .contains("Update Ostrata")
+    );
 }
 #[test]
 fn links_preserve_sources() {
